@@ -35,6 +35,9 @@ the public-API contract.
   that late until a retune; it now drops up to 3 s of decoded sound instead. The producer also kept the measured audio
   shift after a bridge jump, so the next seam jumped the bridge again by the same amount: an early sound stop of 2 s
   turned into 4 s at the next seam.
+- **A live reconnect or producer rebuild re-arms the AudioBridge.** Only a VOD restart called `startSegment()`, so a
+  bridged live session kept its free-running counter across a reopen and played the sound late by whatever the failed
+  producer had read but never served.
 
 ### Diagnostics
 
