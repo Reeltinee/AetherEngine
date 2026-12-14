@@ -19,6 +19,10 @@ the public-API contract.
 
 ### Fixed
 
+- **Software path: live picture keeps playing when the sound stops.** The live clock held for a rebuffer
+  whenever the sound ran dry at the edge, with the picture's buffer full, so a channel whose sound
+  stopped froze until it came back. When the newest media runs 3 s past the last sound, the clock now
+  runs on the picture and holds only when the picture runs dry.
 - **A live clock that steps back about a second keeps sound and picture together.** Steps back up to 0.5 s
   are repaired in place and steps of 1.5 s or more start a new timeline, but anything in between reached
   the muxer as-is: negative frame durations and lost presentation times, and the sound half a second off

@@ -52,6 +52,33 @@ struct AudioLookaheadPolicyTests {
         #expect(a == .pauseForRebuffer)
     }
 
+    @Test("sound gone while the picture runs on: no pause, and a hold resumes on the picture's buffer")
+    func soundGoneRunsOnThePicture() {
+        // The ring's newest media is 10 s past the last sound, with 8 s of picture ahead of the clock.
+        let running = AudioLookaheadPolicy.clockAction(
+            rebuffering: false, lastFedAudioPTS: 12000.1, clockSeconds: 12000,
+            atRingEnd: true, sourceEnded: false, bufferedAheadSeconds: 8, newestSourcePts: 12010)
+        #expect(running == .none)
+        let held = AudioLookaheadPolicy.clockAction(
+            rebuffering: true, lastFedAudioPTS: 12000.1, clockSeconds: 12001,
+            atRingEnd: true, sourceEnded: false, bufferedAheadSeconds: 8, resumeCushionSeconds: 3,
+            newestSourcePts: 12010)
+        #expect(held == .resume)
+        // The picture itself runs dry: that is still an underrun.
+        let dry = AudioLookaheadPolicy.clockAction(
+            rebuffering: false, lastFedAudioPTS: 12000.1, clockSeconds: 12009.95,
+            atRingEnd: true, sourceEnded: false, bufferedAheadSeconds: 0.05, newestSourcePts: 12010)
+        #expect(dry == .pauseForRebuffer)
+    }
+
+    @Test("both tracks dry together is a source underrun, not stopped sound")
+    func bothDryStillPauses() {
+        let a = AudioLookaheadPolicy.clockAction(
+            rebuffering: false, lastFedAudioPTS: 12000.1, clockSeconds: 12000,
+            atRingEnd: true, sourceEnded: false, bufferedAheadSeconds: 0.6, newestSourcePts: 12000.6)
+        #expect(a == .pauseForRebuffer)
+    }
+
     @Test("low lead with packets still in the ring is decode lag, not an underrun")
     func lowLeadNotAtEndDoesNothing() {
         let a = AudioLookaheadPolicy.clockAction(

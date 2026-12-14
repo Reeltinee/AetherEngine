@@ -4088,7 +4088,8 @@ final class SoftwarePlaybackHost {
                     atRingEnd: audioLookahead.current >= ring.seqBounds.end,
                     sourceEnded: sourceEnded(),
                     bufferedAheadSeconds: ahead,
-                    resumeCushionSeconds: cushion
+                    resumeCushionSeconds: cushion,
+                    newestSourcePts: newest
                 ) {
                 case .pauseForRebuffer:
                     rebuffering = true
