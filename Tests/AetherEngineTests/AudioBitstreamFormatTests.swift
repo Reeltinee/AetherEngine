@@ -24,7 +24,7 @@ struct AudioBitstreamFormatTests {
         #expect(Self.sniff(Self.ac3Stereo) == .ac3(sampleRate: 48000, channels: 2))
         #expect(Self.sniff(Self.ac3Surround) == .ac3(sampleRate: 48000, channels: 6))
         #expect(Self.sniff(Self.ac3Mono) == .ac3(sampleRate: 48000, channels: 1))
-        #expect(Self.sniff(Self.eac3) == .eac3)
+        #expect(Self.sniff(Self.eac3) == .eac3(sampleRate: 48000, channels: 2, samplesPerFrame: 1536))
         #expect(Self.sniff(Self.aacLC48k) == .adts(objectType: 2, samplingIndex: 3, channelConfiguration: 2))
         #expect(Self.sniff(Self.aac24k) == .adts(objectType: 2, samplingIndex: 6, channelConfiguration: 2))
         #expect(Self.sniff(Self.mp2) == .mpegAudio(layer: 2))
@@ -64,6 +64,37 @@ struct AudioBitstreamFormatTests {
         #expect(gate.observe(aac) == nil)   // bound now
     }
 
+    @Test("a codec outside the read families is never gated, though FLAC's frame sync reads as ADTS")
+    func flacIsNotGated() {
+        // The first bytes of a FLAC frame from ffmpeg's encoder: sync FF F8.
+        let flacFrame: [UInt8] = [0xFF, 0xF8, 0x69, 0x08, 0x00, 0x08, 0x8E, 0x00]
+        var gate = AudioFormatChangeGate(declaredCodec: AV_CODEC_ID_FLAC, strict: true)
+        for _ in 0..<5 { #expect(gate.observe(Self.sniff(flacFrame)) == nil) }
+        #expect(gate.bound == nil)
+    }
+
+    @Test("a first frame that matches the container clears a half-counted candidate")
+    func initialBindClears() {
+        var gate = AudioFormatChangeGate(declaredCodec: AV_CODEC_ID_AC3, strict: false)
+        let ac3 = Self.sniff(Self.ac3Stereo), aac = Self.sniff(Self.aacLC48k)
+        #expect(gate.observe(aac) == nil)
+        #expect(gate.observe(aac) == nil)
+        #expect(gate.observe(ac3) == nil)   // binds AC-3; the two AAC packets no longer count
+        #expect(gate.observe(aac) == nil)
+        #expect(gate.observe(aac) == nil)
+        #expect(gate.observe(aac) == aac)
+    }
+
+    @Test("E-AC-3 reads its rate, channels and frame length; reduced-rate frames halve the rate")
+    func eac3Fields() {
+        // fscod 3 with fscod2 1 (22.05 kHz), acmod 7 with the LFE: 5.1.
+        let reduced: [UInt8] = [0x0B, 0x77, 0x00, 0xBF, 0xDF, 0x87, 0xC0, 0x00]
+        #expect(Self.sniff(reduced) == .eac3(sampleRate: 22050, channels: 6, samplesPerFrame: 1536))
+        // numblkscod 0: one block per frame.
+        let oneBlock: [UInt8] = [0x0B, 0x77, 0x00, 0xBF, 0x04, 0x87, 0xC0, 0x00]
+        #expect(Self.sniff(oneBlock) == .eac3(sampleRate: 48000, channels: 2, samplesPerFrame: 256))
+    }
+
     @Test("frames that contradict the container from the first packet count as a change")
     func declaredMismatch() {
         var gate = AudioFormatChangeGate(declaredCodec: AV_CODEC_ID_AC3, strict: false)
@@ -98,7 +129,7 @@ struct AudioBitstreamFormatTests {
     @Test("after a change, AC-3, E-AC-3 and AAC-LC at 32 kHz or more stream-copy; HE-AAC-looking and MPEG audio bridge")
     func changedFormatRoute() {
         #expect(HLSVideoEngine.streamCopiesChangedFormat(.ac3(sampleRate: 48000, channels: 6)))
-        #expect(HLSVideoEngine.streamCopiesChangedFormat(.eac3))
+        #expect(HLSVideoEngine.streamCopiesChangedFormat(.eac3(sampleRate: 48000, channels: 6, samplesPerFrame: 1536)))
         #expect(HLSVideoEngine.streamCopiesChangedFormat(.adts(objectType: 2, samplingIndex: 3, channelConfiguration: 2)))
         #expect(HLSVideoEngine.streamCopiesChangedFormat(.adts(objectType: 2, samplingIndex: 5, channelConfiguration: 2)))
         // The CNN capture: Main-signaled at a 24 kHz core, decoding to 48 kHz (implicit SBR).

@@ -40,8 +40,10 @@ extension HLSVideoEngine {
             channels = Int32(ch)
             par.pointee.frame_size = 1536
             par.pointee.profile = -99 // AV_PROFILE_UNKNOWN
-        case .eac3:
-            par.pointee.frame_size = 1536
+        case .eac3(let rate, let ch, let samplesPerFrame):
+            par.pointee.sample_rate = Int32(rate)
+            channels = Int32(ch)
+            par.pointee.frame_size = Int32(samplesPerFrame)
             par.pointee.profile = -99
         case .adts(let objectType, let samplingIndex, let channelConfiguration):
             par.pointee.sample_rate = Int32(AudioBitstreamFormat.adtsSampleRates[samplingIndex])
