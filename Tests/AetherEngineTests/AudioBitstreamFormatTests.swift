@@ -106,4 +106,20 @@ struct AudioBitstreamFormatTests {
         #expect(!HLSVideoEngine.streamCopiesChangedFormat(.adts(objectType: 2, samplingIndex: 6, channelConfiguration: 2)))
         #expect(!HLSVideoEngine.streamCopiesChangedFormat(.mpegAudio(layer: 2)))
     }
+
+    @Test("a new audio PID takes over a stream-copied AC-3 or E-AC-3 track with its own codec, and any readable one a bridged track")
+    func audioFollowCompatibility() {
+        func compatible(_ bytes: [UInt8], _ codec: AVCodecID, bridged: Bool = false) -> Bool {
+            bytes.withUnsafeBytes {
+                HLSSegmentProducer.audioFollowCompatible($0, boundCodec: codec, bridged: bridged,
+                                                         stripsADTS: false, asc: nil)
+            }
+        }
+        #expect(compatible(Self.ac3Surround, AV_CODEC_ID_AC3))
+        #expect(compatible(Self.eac3, AV_CODEC_ID_EAC3))
+        #expect(!compatible(Self.eac3, AV_CODEC_ID_AC3))
+        #expect(!compatible(Self.aacLC48k, AV_CODEC_ID_AC3))
+        #expect(compatible(Self.aacLC48k, AV_CODEC_ID_AC3, bridged: true))
+        #expect(!compatible([0, 0, 1, 0xC0, 0, 0, 0], AV_CODEC_ID_AC3, bridged: true))
+    }
 }

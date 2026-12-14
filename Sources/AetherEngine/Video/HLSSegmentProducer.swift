@@ -2176,6 +2176,26 @@ final class HLSSegmentProducer: @unchecked Sendable {
         return boundSilentSeconds >= audioFollowSilenceSeconds
     }
 
+    /// Whether a new audio stream's frames can take over the bound track (AE#996, widened). A bridged
+    /// track decodes whatever it is fed, and on live its decoder follows a codec change, so any frame the
+    /// header sniff reads will do. A stream-copied ADTS track needs frames matching its AudioSpecificConfig.
+    /// A stream-copied AC-3 or E-AC-3 track takes frames of its own codec: the AC-3 sample entry follows
+    /// the frames' layout on its own path, and E-AC-3's dec3 describes the stream.
+    static func audioFollowCompatible(_ frame: UnsafeRawBufferPointer, boundCodec: AVCodecID, bridged: Bool,
+                                      stripsADTS: Bool, asc: UnsafeRawBufferPointer?) -> Bool {
+        let sniffed = AudioBitstreamFormat.sniff(frame)
+        if bridged { return sniffed != nil }
+        if stripsADTS {
+            guard let asc, asc.count >= 2 else { return false }
+            return adtsFrameMatchesASC(frame, asc: asc)
+        }
+        switch (boundCodec, sniffed) {
+        case (AV_CODEC_ID_AC3, .ac3?): return true
+        case (AV_CODEC_ID_EAC3, .eac3?): return true
+        default: return false
+        }
+    }
+
     /// Whether an ADTS frame carries the format the bound track's AudioSpecificConfig declares
     /// (object type, sampling index, channel configuration). The fMP4 sample entry is written once
     /// from that ASC, so a stream may only take over the track when its frames match it.
@@ -2196,11 +2216,14 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// Pump thread. Counts a compatible candidate and rebinds the audio track to it when
     /// `audioFollowDecision` says so; an incompatible one is reported once and left foreign.
     private func considerAudioFollow(_ packet: UnsafeMutablePointer<AVPacket>, candidate: Int32, audio: AudioConfig) {
-        guard audio.bridge == nil, audio.stripAacAdts,
-              let data = packet.pointee.data, packet.pointee.size > 0,
-              let asc = audio.codecpar.pointee.extradata, audio.codecpar.pointee.extradata_size >= 2,
-              Self.adtsFrameMatchesASC(UnsafeRawBufferPointer(start: data, count: Int(packet.pointee.size)),
-                                       asc: UnsafeRawBufferPointer(start: asc, count: Int(audio.codecpar.pointee.extradata_size)))
+        guard let data = packet.pointee.data, packet.pointee.size > 0,
+              Self.audioFollowCompatible(
+                  UnsafeRawBufferPointer(start: data, count: Int(packet.pointee.size)),
+                  boundCodec: audio.codecpar.pointee.codec_id, bridged: audio.bridge != nil,
+                  stripsADTS: audio.stripAacAdts,
+                  asc: audio.codecpar.pointee.extradata.map {
+                      UnsafeRawBufferPointer(start: $0, count: Int(audio.codecpar.pointee.extradata_size))
+                  })
         else {
             if audioFollowRefusalLogged.insert(candidate).inserted {
                 EngineLog.emit(

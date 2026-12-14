@@ -48,6 +48,11 @@ the public-API contract.
   (55 ms early on an AAC rewind in the matrix). When both boundaries sit within 1 s of each other on the source clock,
   the audio now takes the video's shift; an amux creative's audio, a whole clock away, is still snapped.
 
+- **Live sound that moves to another PID is followed on AC-3, E-AC-3 and bridged tracks.** The native route followed a
+  new audio PID only for stream-copied ADTS AAC, so a channel whose AC-3 moved PIDs (a provider switch) went silent.
+  A stream-copied AC-3 or E-AC-3 track now takes frames of its own codec from the new PID, and a bridged track any
+  frame it can read.
+
 ### Diagnostics
 
 - **`AETHER_SERVED_DUMP=<dir>` copies what the loopback server delivers.** One directory per server with each init,
