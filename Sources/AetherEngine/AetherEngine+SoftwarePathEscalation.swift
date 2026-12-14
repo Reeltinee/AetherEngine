@@ -26,7 +26,16 @@ extension AetherEngine {
             nativeRemoteHLS: loadedOptions.nativeRemoteHLS,
             hostAllowsEscalation: loadedOptions.escalatesToSoftwarePath,
             finitePlaylist: !loadedOptions.isLive,
-            rebuildPossible: sessionReloadRefusal == nil)
+            rebuildPossible: sessionReloadRefusal == nil || liveRejoinPlaylistURL != nil)
+    }
+
+    /// A live session on the engine's own ingest, which reads forward only, so `sessionReloadRefusal`
+    /// refuses a rebuild in place. It has no position to keep: the software path joins the same playlist
+    /// afresh at the live edge, as a host's retune would, without the native route's failure first.
+    @MainActor
+    var liveRejoinPlaylistURL: URL? {
+        guard loadedOptions.isLive, isCustomSource, !customSourceIsSeekable else { return nil }
+        return (customReader as? HLSLiveIngestReader)?.engineRejoinPlaylistURL
     }
 
     @MainActor
@@ -145,7 +154,7 @@ extension AetherEngine {
             positionSeconds: resumesAt,
             duringStartup: duringStartup))
 
-        let rebuild = startTakeoverRebuild { $0.preferredDecodePath = .software }
+        let rebuild = startTakeoverRebuild(rejoiningLive: true) { $0.preferredDecodePath = .software }
 
         do {
             try await rebuild.value
@@ -197,7 +206,8 @@ extension AetherEngine {
     /// of unwinding, and the rebuild continues its #361 startup sequence rather than dropping the
     /// host's bar back to zero.
     @MainActor
-    func startTakeoverRebuild(applying change: @escaping @Sendable (inout LoadOptions) -> Void) -> Task<Void, Error> {
+    func startTakeoverRebuild(rejoiningLive: Bool = false,
+                              applying change: @escaping @Sendable (inout LoadOptions) -> Void) -> Task<Void, Error> {
         let supersededGeneration = loadGeneration
         let duringStartup = waitingLoadGenerations.contains(supersededGeneration)
         let rebuild = Task { @MainActor in
@@ -214,7 +224,20 @@ extension AetherEngine {
                 self.abandonStartupContinuation()
                 self.softwarePathTakeoverArm = nil
             }
-            _ = try await self.reloadAtCurrentPosition(applying: change)
+            if rejoiningLive, let playlist = self.liveRejoinPlaylistURL {
+                var options = self.loadedOptions
+                change(&options)
+                EngineLog.emit("[AetherEngine] #561 live: joining the same playlist afresh on the software path "
+                               + "(the live ingest reads forward only and cannot be rebuilt in place)",
+                               category: .engine)
+                _ = try await self.load(
+                    source: .custom(HLSLiveIngestReader.engineIngest(
+                        playlistURL: playlist, httpHeaders: options.httpHeaders,
+                        diagnosticContext: options.sourceDiagnosticsContext), formatHint: "mpegts"),
+                    options: options)
+            } else {
+                _ = try await self.reloadAtCurrentPosition(applying: change)
+            }
         }
         softwarePathRebuild = rebuild
         return rebuild

@@ -31,6 +31,18 @@ final class HLSLiveIngestHeaderTests: XCTestCase {
         XCTAssertTrue(request.allHTTPHeaderFields?.isEmpty ?? true)
     }
 
+    /// A live escalation joins the engine's own ingest afresh on the software path; a host's reader is
+    /// the host's to rebuild.
+    func testOnlyAnEngineIngestOffersARejoin() {
+        let url = URL(string: "https://origin.example/live/master.m3u8")!
+        let engine = HLSLiveIngestReader.engineIngest(playlistURL: url, httpHeaders: [:], diagnosticContext: nil)
+        defer { engine.close() }
+        XCTAssertEqual(engine.engineRejoinPlaylistURL, url)
+        let host = HLSLiveIngestReader(playlistURL: url)
+        defer { host.close() }
+        XCTAssertNil(host.engineRejoinPlaylistURL)
+    }
+
     /// Audit LOAD-208: the engine's own ingest reads the session store, so a rotated token reaches it.
     func testEngineIngestFollowsTheSessionHeaderStore() throws {
         let reader = HLSLiveIngestReader.engineIngest(

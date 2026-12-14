@@ -19,6 +19,11 @@ the public-API contract.
 
 ### Fixed
 
+- **A live channel the native route cannot play moves to the software path.** The engine plays a live
+  HLS URL through its own ingest, which reads forward only, so the session refused every rebuild in place,
+  and with it the software path: AE#627's escalation for a live join with no entry point the native route
+  can open said "not on offer", and so did one for an AVPlayer refusal. A live session on the engine's own
+  ingest now joins the same playlist afresh on the software path instead (it has no position to keep).
 - **A live channel whose sound goes quiet keeps playing its picture.** AVPlayer waits on every track, so
   when a source stopped sending sound the picture froze where the sound ran out. The A/V watchdog then
   reopened the source, whose probe spent its whole analysis window looking for the missing sound before
