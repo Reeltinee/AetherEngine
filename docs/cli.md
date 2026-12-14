@@ -821,6 +821,8 @@ With the URL, `init.mp4` is one `curl` away. The fMP4 segments are already on di
 
 Fetch the init segment only. A second client asking for the playlist or for segments is a consumer the session then accounts for.
 
+**Every served byte, without a second client.** Set `AETHER_SERVED_DUMP=<dir>` in the environment of any run and each loopback server writes what it delivered into `<dir>/server-NNN/`: `init<V>.mp4` for every init version, `seg<N>.mp4` for every delivered segment, the last `media.m3u8`, and `segments.tsv` (index, init version, discontinuity flag, duration per delivered segment). A live reopen starts a new server, so it gets its own directory. Nothing is written without the variable.
+
 ### Seek bursts (`--seek-every`)
 
 `--seek-every N` seeks once every N ticks past tick 10. It walks `--seek-pattern <abs,abs,...>` if given, otherwise it makes a short backward hop. `--seek-count K` stops after K seeks, so a run can be a BURST and then play.
