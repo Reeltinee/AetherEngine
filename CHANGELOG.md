@@ -30,6 +30,12 @@ the public-API contract.
   the picture at an outage) kept the stretch it missed as a permanent A/V offset. Both streams now share one offset
   per seam, the estimate of the stream that ran later before it.
 
+- **Bridged live sound keeps up with the picture after a backward seam.** The AudioBridge ignored a negative timeline
+  residual, so sound that came back after the picture (a splice overlap, a rewind deeper on the sound's clock) stayed
+  that late until a retune; it now drops up to 3 s of decoded sound instead. The producer also kept the measured audio
+  shift after a bridge jump, so the next seam jumped the bridge again by the same amount: an early sound stop of 2 s
+  turned into 4 s at the next seam.
+
 ### Diagnostics
 
 - **`AETHER_SERVED_DUMP=<dir>` copies what the loopback server delivers.** One directory per server with each init,

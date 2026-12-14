@@ -918,6 +918,15 @@ Non-streamable codecs route through `AudioBridge` in one of two modes (`LoadOpti
   - Why stereo avoids EAC3 (AE#395): an AirPlay 2 optical adapter played one MPEG-TS program's stream-copied AC3 5.1 but was silent on the bridged EAC3 stereo of the same program. So whichever track `av_find_best_stream` happened to pick decided whether the viewer heard anything.
 - **`.lossless`** (opt-in): FLAC up to 7.1 lossless, which AVPlayer decodes to LPCM. It needs a sink that takes multichannel LPCM: an AVR over HDMI, or an AVR or soundbar on eARC. A Sonos Arc on eARC takes 6-channel LPCM, so a 7.1 source arrives there as lossless 5.1, folded by tvOS. Behind legacy ARC, which carries stereo LPCM or a Dolby bitstream only, the LPCM is downmixed to stereo, and `.surroundCompat` is the right mode.
 
+#### Live seams on a bridged track
+
+The bridge's encoder counter runs on its own and never rewinds, so a live timestamp jump reaches it as a residual: how far the sound's own seam is from the picture's.
+
+- A positive residual (the sound stopped before the picture did) moves the counter ahead, and AVPlayer plays the stretch as silence.
+- A negative residual (the sound would come back after the picture) drops that much decoded sound before the encoder, at most `AudioBridge.maxTimelineDropSeconds` (3 s). It used to be ignored, and the sound stayed late until the next retune.
+- After either, the producer keeps the video-derived shift as the audio's own, so the next seam measures from where the bridge now is. Keeping the measured shift jumped the bridge again by the same residual at the following seam.
+- A codec change on the same PID replaces the bridge's decoder and keeps the encoder and its counter.
+
 #### Layouts FLAC cannot label
 
 A FLAC track in fMP4 cannot tell CoreMedia its channel layout (AE#1120). CoreMedia ignores a `chnl` box, a QuickTime `chan` box and a `WAVEFORMATEXTENSIBLE_CHANNEL_MASK` comment next to or inside `dfLa` (measured on macOS 27), and Apple's own `afconvert` loses the layout the same way. It assumes the FLAC default for the channel count instead:

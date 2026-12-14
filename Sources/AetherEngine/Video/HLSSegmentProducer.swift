@@ -4414,6 +4414,10 @@ final class HLSSegmentProducer: @unchecked Sendable {
                                 bridge.noteTimelineJump(
                                     deltaSeconds: Double(driftTicks) * tbSec
                                 )
+                                // The bridge's output now follows the video-derived shift. Keeping the
+                                // measured one made the next seam measure the same residual again and jump
+                                // the bridge twice (sound 2 s late after an early stop, then 4 s).
+                                newShift = candidate
                                 inherited = true
                             } else {
                                 // Stream-copy: apply candidate verbatim (absolute, not clamped to lastOutputDts).
@@ -4473,6 +4477,8 @@ final class HLSSegmentProducer: @unchecked Sendable {
                                     "[HLSSegmentProducer] audio rebase corrected via bridge jump (drift=\(driftTicks) ticks)",
                                     category: .session
                                 )
+                                // As above: the next seam measures from where the bridge now is.
+                                audioShiftPts = derivedShift
                             } else {
                                 // Stream-copy: apply seam-derived shift; sub-frame overlap left to OutputTimestampSanitizer;
                                 // only > 0.5 s overlap re-anchors.
