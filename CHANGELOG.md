@@ -19,6 +19,13 @@ the public-API contract.
 
 ### Fixed
 
+- **Live sound stays with the picture across a lost segment.** A live source that loses a stretch of
+  sound without its timestamps jumping far enough to rebase (an origin answering 404 for one segment, the
+  second of silence before the producer follows audio to a new PID) left a hole in the served audio. On
+  the native route the frame before it was written as lasting the whole hole, and on a bridged track the
+  encoder's counter ran on, so the sound after it played out of step with the picture by up to the hole's length. Live now fills such
+  holes with silence, up to 9 s, on stream-copied and bridged tracks alike; a longer jump is a seam and
+  rebases as before. Live never skips the stretch the way a damaged file does.
 - **A live channel whose audio codec changes on the same PID keeps its sound.** An upstream proxy that moves to
   another provider can switch AC-3 to AAC-LC (or AAC-LC to HE-AAC) without a new PID, and with or without a new PMT.
   Every path played on with the old decoder or the old sample entry, and the sound stopped. The packet headers now

@@ -1847,9 +1847,14 @@ final class HLSSegmentProducer: @unchecked Sendable {
         )
         self.isLive = isLive
         self.foldsSequentialTimeline = foldsSequentialTimeline
-        // AE#1208: off for live, like the stream-copy fill. A sequential session's `noteTimelineJump`
-        // only covers jumps past `discontinuityThresholdSeconds`, so it fills too.
-        audio?.bridge?.setFillsSourceGaps(!isLive)
+        // AE#1208. A sequential session's `noteTimelineJump` only covers jumps past
+        // `discontinuityThresholdSeconds`, so it fills too. Live fills the channel bridge's gaps shorter
+        // than a seam (`liveAudioHoleLimitSeconds`); the object bridges stay off there.
+        if isLive, let channel = audio?.bridge as? AudioBridge {
+            channel.setFillsSourceGaps(true, upToSeconds: Self.liveAudioHoleLimitSeconds)
+        } else {
+            audio?.bridge?.setFillsSourceGaps(!isLive)
+        }
         // A live channel can change its audio codec on the same PID (a provider switch upstream).
         audio?.bridge?.setFollowsCodecChanges(isLive)
         self.liveCurrentSegmentIndex = baseIndex
@@ -5361,7 +5366,8 @@ final class HLSSegmentProducer: @unchecked Sendable {
                             exitReason = .muxerFailed
                             break readLoop
                         }
-                        if !isLive { noteBridgeFilledGaps(bridge) }
+                        // Live never skips a damaged stretch; the bridge's record of its fills is dropped.
+                        if !isLive { noteBridgeFilledGaps(bridge) } else { _ = bridge.takeFilledGaps() }
                         continue
                     }
                     if audio.stripAacAdts { Self.stripADTSHeader(packet) }
@@ -5637,13 +5643,14 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// on its timestamps: a brief cut in the sound, then the picture, sound and subtitles together.
     @discardableResult
     private func fillAudioHole(before packet: UnsafeMutablePointer<AVPacket>, audio: AudioConfig,
-                               muxer: MP4SegmentMuxer) -> Int {
+                               muxer: MP4SegmentMuxer, limitSeconds: Double? = nil) -> Int {
         let audioTb = muxer.muxerAudioTimeBase
         guard audioTb.den > 0, muxer.writtenAudioEndPts != Int64.min, packet.pointee.dts != Int64.min,
               let span = Self.audioHoleSpan(writtenEnd: muxer.writtenAudioEndPts, nextDts: packet.pointee.dts,
                                             timeBase: audioTb) else { return 0 }
         let from = Double(span.start) * av_q2d(audioTb)
         let to = Double(span.end) * av_q2d(audioTb)
+        if let limitSeconds, to - from > limitSeconds { return 0 }
         // Filled whether or not the video lost the stretch too: a gap in the audio alone (Opus DTX,
         // joined files) left open put the sound ahead of the picture by its length for the rest of the
         // segment. Whether to skip it is `settleAudioHoles`' call, once the video has passed it.
@@ -5655,7 +5662,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
             var pkt: UnsafeMutablePointer<AVPacket>? = silent
             trackedPacketFree(&pkt)
         })
-        unconfirmedAudioHoles.append((from, to))
+        if !isLive { unconfirmedAudioHoles.append((from, to)) }
         switch outcome {
         case .unavailable(let reason):
             // Once per producer: an Opus DTX track has a hole at every pause, and the reason never changes.
@@ -5848,6 +5855,10 @@ final class HLSSegmentProducer: @unchecked Sendable {
 
     /// Far above the 1 ms rounding of Matroska timestamps and the odd dropped frame, well below a hole.
     static let audioHoleThresholdSeconds = 0.25
+
+    /// Live fills audio holes up to this long. Past `discontinuityThresholdSeconds` the timestamps
+    /// rebase and close the hole, so a fill there would count the jump twice.
+    static let liveAudioHoleLimitSeconds = discontinuityThresholdSeconds - 1
 
     /// The segment a held stream-copy audio packet belongs to: the index recorded when it was read on a
     /// live or video-cut-following session, else its own presentation time against the plan. The loop
@@ -6146,8 +6157,8 @@ final class HLSSegmentProducer: @unchecked Sendable {
                 let inferred = SourceTimestampBounds.difference(next, packet.pointee.dts)
                 // A frame before a hole would take the whole hole as its duration and hide it from
                 // fillAudioHole (Matroska AAC without BlockDuration). It plays one codec frame.
-                let frame = isLive ? nil : (Self.codecFrameDuration(audio)
-                                            ?? (audioFallbackDurationPts > 0 ? audioFallbackDurationPts : nil))
+                let frame = Self.codecFrameDuration(audio)
+                    ?? (audioFallbackDurationPts > 0 ? audioFallbackDurationPts : nil)
                 if let frame, Double(inferred) * av_q2d(audio.inputTimeBase) >= Self.audioHoleThresholdSeconds {
                     packet.pointee.duration = frame
                 } else {
@@ -6167,6 +6178,10 @@ final class HLSSegmentProducer: @unchecked Sendable {
             // The hole fill already wrote silence up to this packet; a remainder waits for the next one.
             if holeFrames == 0 { fillAudioCadence(before: packet, audio: audio, muxer: muxer) }
             settleAudioHoles(muxer: muxer)
+        } else {
+            // A live hole shorter than a seam (a lost segment, the silence before an audio follow) is
+            // filled the same way; there is no damaged stretch to skip on live.
+            fillAudioHole(before: packet, audio: audio, muxer: muxer, limitSeconds: Self.liveAudioHoleLimitSeconds)
         }
         let prime = copyAudioPrimeCandidate(packet)
         let corrupt = (packet.pointee.flags & AV_PKT_FLAG_CORRUPT) != 0
