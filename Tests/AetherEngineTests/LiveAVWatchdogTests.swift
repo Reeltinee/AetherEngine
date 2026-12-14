@@ -74,4 +74,20 @@ struct LiveAVWatchdogTests {
         var dog = LiveAVWatchdog()
         #expect(run(&dog, seconds: 30, sound: { _ in false }) == nil)
     }
+
+    @Test("starvation the producer accepted (it plays on over silence) is no verdict until sound returns")
+    func acceptedStarvation() {
+        var dog = LiveAVWatchdog()
+        guard case .starved? = run(&dog, seconds: 20, sound: { $0 < 5 }) else {
+            Issue.record("no starved verdict")
+            return
+        }
+        dog.acceptStarvation()
+        #expect(run(&dog, from: 20, seconds: 20, sound: { _ in false }) == nil)
+        // Sound back, then gone again: starved once more.
+        guard case .starved? = run(&dog, from: 40, seconds: 20, sound: { $0 < 42 }) else {
+            Issue.record("no starved verdict after the sound came back and left")
+            return
+        }
+    }
 }

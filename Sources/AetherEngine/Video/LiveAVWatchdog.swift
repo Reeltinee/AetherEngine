@@ -42,11 +42,15 @@ struct LiveAVWatchdog: Sendable, Equatable {
     private var audioWrittenAtVideo: Double?
     private var lastVideo: Double?
     private var outOfStepSince: Double?
+    /// The producer keeps the picture playing over the silence (its silence keeper), so starvation is no
+    /// verdict until sound has been written again.
+    private var starvationAccepted = false
 
     mutating func noteAudio(outputSeconds: Double) {
         guard outputSeconds.isFinite else { return }
         lastAudioEnd = outputSeconds
         hadSound = true
+        starvationAccepted = false
         audioWrittenAtVideo = lastVideo ?? audioWrittenAtVideo
     }
 
@@ -59,7 +63,7 @@ struct LiveAVWatchdog: Sendable, Equatable {
         let writtenAt = audioWrittenAtVideo ?? video
         if audioWrittenAtVideo == nil { audioWrittenAtVideo = video }
         let silentFor = video - writtenAt
-        if silentFor >= Self.starvationSeconds { return .starved(seconds: silentFor) }
+        if silentFor >= Self.starvationSeconds { return starvationAccepted ? nil : .starved(seconds: silentFor) }
         guard let audio = lastAudioEnd else { return nil }
         guard silentFor < Self.flowingWindowSeconds else {
             outOfStepSince = nil
@@ -73,6 +77,12 @@ struct LiveAVWatchdog: Sendable, Equatable {
         let since = outOfStepSince ?? video
         outOfStepSince = since
         return video - since >= Self.divergenceHoldSeconds ? .outOfStep(seconds: offset) : nil
+    }
+
+    /// The sound left the source and nothing says where it went: the picture plays on over silence, and
+    /// starvation stops being a verdict until sound comes back.
+    mutating func acceptStarvation() {
+        starvationAccepted = true
     }
 
     /// A seam: both streams start over on the rebased timeline. Whether sound had flowed is kept, so

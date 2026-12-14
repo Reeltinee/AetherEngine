@@ -178,4 +178,34 @@ struct Issue1208BridgeSourceGapTests {
         // The source's 1 s gap plus the 0.5 s jump, and nothing filled for the jump.
         #expect(abs(result.end - (fixture.lastSourceEnd + 0.5)) < 0.05)
     }
+
+    @Test("Silence kept over a quiet source is not filled again when the sound comes back")
+    func keptSilenceIsNotFilledTwice() throws {
+        // The sound goes quiet for 2 s after 1 s; the keeper covered 1.5 s of it before it came back.
+        let fixture = try Fixture(seconds: 3, gapAfter: 1, gapSeconds: 2)
+        let bridge = try AudioBridge(srcCodecpar: fixture.codecpar, srcTimeBase: fixture.timeBase, mode: .surroundCompat)
+        defer { bridge.close() }
+        bridge.setFillsSourceGaps(true, upToSeconds: HLSSegmentProducer.liveAudioHoleLimitSeconds)
+        var out: [UnsafeMutablePointer<AVPacket>] = []
+        defer {
+            for p in out {
+                var pp: UnsafeMutablePointer<AVPacket>? = p
+                trackedPacketFree(&pp)
+            }
+        }
+        var kept = false
+        for p in fixture.packets {
+            if !kept, Double(p.pointee.pts) * av_q2d(fixture.timeBase) >= 2.9 {
+                out.append(contentsOf: bridge.keepUpWithSilence(seconds: 1.5))
+                kept = true
+            }
+            out.append(contentsOf: try bridge.feed(packet: p))
+            _ = bridge.takeFilledGaps()
+        }
+        out.append(contentsOf: bridge.flush())
+        let last = try #require(out.last)
+        let end = Double(last.pointee.pts + last.pointee.duration) * av_q2d(bridge.encoderTimeBase)
+        // 1.5 s kept, the other 0.5 s filled: the output still ends where the source does.
+        #expect(abs(end - fixture.lastSourceEnd) < 0.05, "output ends at \(end)s, source at \(fixture.lastSourceEnd)s")
+    }
 }
