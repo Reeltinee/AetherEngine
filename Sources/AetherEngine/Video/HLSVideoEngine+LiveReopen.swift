@@ -90,7 +90,8 @@ extension HLSVideoEngine {
             return true
         case .sourceReplay, .eof, .readError, .keyframeStarvation:
             return !sourceReopenable
-        case .stopRequested, .muxerFailed, .backpressureWedge, .needsAudioSampleEntryPrime, .videoConfigurationChanged:
+        case .stopRequested, .muxerFailed, .backpressureWedge, .needsAudioSampleEntryPrime, .videoConfigurationChanged,
+             .audioFormatChanged:
             // muxerFailed / needsAudioSampleEntryPrime: handleLiveMuxerFailure and the AE#222 arm rebuild
             // the producer into the SAME provider, so an eager halt here would 503 the very provider the
             // rebuild is about to serve; both arms halt themselves once their budget is exhausted.
@@ -288,6 +289,10 @@ extension HLSVideoEngine {
             handleAudioSampleEntryPrimeNeeded(prod)
             return
         }
+        if case .audioFormatChanged(let format) = reason {
+            handleLiveAudioFormatChange(prod, format: format)
+            return
+        }
         // #99 failure mode B: a muxer death (e.g. first cut before any bridged audio packet, so
         // mov_write_moov cannot build the dec3 box) previously had NO recovery arm; the session sat
         // starved forever. VOD: bounded revive through the normal restart path, which rebuilds the muxer
@@ -417,7 +422,7 @@ extension HLSVideoEngine {
         }
         switch reason {
         case .stopRequested, .muxerFailed, .backpressureWedge, .needsAudioSampleEntryPrime, .videoConfigurationChanged,
-             .decryptionRefused:
+             .decryptionRefused, .audioFormatChanged:
             // muxerFailed, needsAudioSampleEntryPrime and decryptionRefused never reach here (their arms
             // above return first).
             return
@@ -1038,7 +1043,7 @@ extension HLSVideoEngine {
     /// continues at the live continuation point behind #EXT-X-DISCONTINUITY (the dead pump dropped its
     /// pending look-behind packets; the join gate re-syncs at the next IDR). `sessionAudioMoovPrimeFrame`
     /// flows in through `makeProducer`.
-    func rebuildLiveProducerInPlace(failed: HLSSegmentProducer) {
+    func rebuildLiveProducerInPlace(failed: HLSSegmentProducer, forceVersionedInit: Bool = false) {
         restartLock.lock()
         guard producer === failed, let prov = provider else {
             restartLock.unlock()
@@ -1052,6 +1057,7 @@ extension HLSVideoEngine {
             )
             newProd.continueLiveReplayHistory(from: failed)
             newProd.firstSegmentDiscontinuous = true
+            newProd.firstInitForcedVersioned = forceVersionedInit
             let newEpoch = newProd.epoch
             newProd.onVideoShiftKnown = { [weak self] shiftPts, _, _ in
                 self?.handleLiveTimelineRebase(shiftPts, seamOutputSeconds: outputEnd, producerEpoch: newEpoch)

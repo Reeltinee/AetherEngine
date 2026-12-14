@@ -131,14 +131,34 @@ final class AudioDecoder: @unchecked Sendable {
         #endif
     }
 
+    /// Reads each packet's own header for a codec change the container did not announce (a live
+    /// channel moving from AC-3 to AAC on the same PID). Family-level: the decoder follows rate and
+    /// channel changes inside a family by itself.
+    private var formatGate: AudioFormatChangeGate?
+
+    /// Live sources whose audio codec can change on the same stream turn the check on.
+    var followsCodecChanges = false
+
+    /// How many times the decoder was replaced for a codec change this session.
+    private(set) var codecChangeCount = 0
+
     func decode(packet: UnsafeMutablePointer<AVPacket>) -> [CMSampleBuffer] {
         stateLock.lock()
         defer { stateLock.unlock() }
-        guard let ctx = codecContext else { return [] }
         var results: [CMSampleBuffer] = []
+        if followsCodecChanges, let data = packet.pointee.data, packet.pointee.size > 0 {
+            if formatGate == nil { formatGate = AudioFormatChangeGate(declaredCodec: codecID, strict: false) }
+            let sniffed = AudioBitstreamFormat.sniff(UnsafeRawBufferPointer(start: data, count: Int(packet.pointee.size)))
+            if let changed = formatGate?.observe(sniffed),
+               AudioBitstreamFormat.family(of: codecID) != changed.family {
+                if let flushed = emitPending() { results.append(flushed) }
+                replaceDecoderLocked(for: changed)
+            }
+        }
+        guard let ctx = codecContext else { return results }
 
         let sendRet = avcodec_send_packet(ctx, packet)
-        guard sendRet >= 0 else { return [] }
+        guard sendRet >= 0 else { return results }
 
         var frame: UnsafeMutablePointer<AVFrame>? = av_frame_alloc()
         defer { av_frame_free(&frame) }
@@ -162,6 +182,36 @@ final class AudioDecoder: @unchecked Sendable {
         }
 
         return results
+    }
+
+    /// A live stream's audio changed codec on the same stream: a decoder for the new one replaces the
+    /// old, and the resampler and the gapless clock start over from its first frame. Called with
+    /// `stateLock` held. On failure the old context is gone and the decoder stays silent until the
+    /// stream returns to a codec it can open (`decode` returns nothing without a context).
+    private func replaceDecoderLocked(for format: AudioBitstreamFormat) {
+        let previous = codecID == AV_CODEC_ID_NONE ? "none" : String(cString: avcodec_get_name(codecID))
+        avcodec_free_context(&codecContext)
+        swr_free(&swrContext)
+        clock.reset()
+        configuredInput = ResamplerInputParameters()
+        codecID = format.codecID
+        codecChangeCount += 1
+        guard let codec = avcodec_find_decoder(format.codecID), let ctx = avcodec_alloc_context3(codec) else {
+            EngineLog.emit("[AudioDecoder] codec change to \(format): no decoder; silent until it changes back",
+                           category: .swPlayback)
+            return
+        }
+        ctx.pointee.pkt_timebase = timeBase
+        guard AudioDecoderOptions.open(ctx, codec) >= 0 else {
+            var dead: UnsafeMutablePointer<AVCodecContext>? = ctx
+            avcodec_free_context(&dead)
+            EngineLog.emit("[AudioDecoder] codec change to \(format): decoder failed to open; silent until it changes back",
+                           category: .swPlayback)
+            return
+        }
+        codecContext = ctx
+        EngineLog.emit("[AudioDecoder] codec change #\(codecChangeCount) on the same stream: \(previous) -> \(format); "
+                       + "decoder replaced", category: .swPlayback)
     }
 
     /// Tear down and rebuild the resampler for a frame whose input parameters changed mid-stream

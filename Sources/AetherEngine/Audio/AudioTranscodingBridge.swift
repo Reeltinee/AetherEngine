@@ -39,6 +39,8 @@ protocol AudioTranscodingBridge: AnyObject, Sendable {
     func startSegment()
     /// Live splice gap correction, in seconds.
     func noteTimelineJump(deltaSeconds: Double)
+    /// Live: follow a codec change on the same stream by replacing the decoder.
+    func setFollowsCodecChanges(_ on: Bool)
     /// AE#1208: fill gaps in the source with silence (VOD). The producer reads what was filled
     /// through `takeFilledGaps`, so a stretch the video lost too still arms the damaged-stretch skip.
     func setFillsSourceGaps(_ on: Bool)
@@ -78,6 +80,9 @@ extension AudioBridge: AudioTranscodingBridge {
 
 extension AudioTranscodingBridge {
     var objectAudioActivity: ObjectAudioActivity? { nil }
+    /// Live: replace the decoder when the stream's packets change codec on the same PID. Only the
+    /// channel bridge decodes a codec that can change that way; the object bridges ignore it.
+    func setFollowsCodecChanges(_ on: Bool) {}
     // SpatialAudioBridge keeps its encoder on the source itself (`place(at:)`).
     func setFillsSourceGaps(_ on: Bool) {}
     func takeFilledGaps() -> [AudioBridge.FilledGap] { [] }
