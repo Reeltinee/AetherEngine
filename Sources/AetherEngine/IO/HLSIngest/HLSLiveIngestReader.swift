@@ -23,6 +23,9 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
     /// Audit LOAD-208: an ingest the engine built for its own reroute reads the session's header
     /// store, so `updateRequestHeaders` reaches it. A host-built reader keeps the headers it was given.
     let followsSessionHeaders: Bool
+    /// The playlist an engine-built ingest reads, so the engine can join it afresh: a live ingest reads
+    /// forward only and cannot be rebuilt in place. nil for a reader the host built.
+    var engineRejoinPlaylistURL: URL? { followsSessionHeaders ? playlistURL : nil }
     private var _headerStore: RequestHeaderStore?
     /// The URL the host gave `httpHeaders` for. A companion inherits its parent's, since its own
     /// playlist URL is one the master named (audit NET-7).
