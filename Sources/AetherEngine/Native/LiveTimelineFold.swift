@@ -77,17 +77,40 @@ struct LiveTimelineFold: Sendable {
     /// libavformat classifies an MPEG-TS whose first timestamp sits within 60 s before the 33-bit wrap
     /// as `AV_PTS_WRAP_SUB_OFFSET` and hands every pre-wrap packet out 2^33 ticks low: an ordinary live
     /// join that starts tens of seconds below zero. The software host's join, clock and live edge assume
-    /// a timeline above zero and stalled there with the clock never moving. Lifting such a packet back
-    /// by the wrap puts the join on the source's own clock, and the wrap itself then reaches the fold
-    /// as an ordinary backward seam. Only timestamps a second or more below zero are lifted: a stream
-    /// that really starts at zero can carry a decode time a frame or two below it, and the last second
-    /// before a wrap seams just as well unlifted. Returns the (pts, dts) pair to use.
-    static func liftedFromWrapOffset(pts: Int64, dts: Int64, wrapTicks: Int64, timeBaseSeconds: Double)
-        -> (pts: Int64, dts: Int64) {
-        guard wrapTicks > 0, timeBaseSeconds > 0, pts != Int64.min, pts < 0, pts > -wrapTicks,
-              Double(pts) * timeBaseSeconds <= -1 else { return (pts, dts) }
-        let liftedDts = dts == Int64.min || dts <= -wrapTicks ? dts : dts + wrapTicks
-        return (pts + wrapTicks, liftedDts)
+    /// a timeline above zero and stalled there with the clock never moving. Lifting such packets back by
+    /// the wrap puts the join on the source's own clock, and the wrap itself then reaches the fold as one
+    /// ordinary backward seam.
+    ///
+    /// One per stream, because the decision is a run's, not a packet's: a decode time a second or more
+    /// below zero starts lifting, every negative timestamp after it is lifted too (so the run never
+    /// splits where it crosses a cutoff, and reordered presentation times near it stay together), and
+    /// the first decode time at or above zero, the wrap, ends it. A stream that really starts at zero
+    /// can carry a decode time a frame or two below it, which never starts a lift.
+    struct WrapOffsetLift: Sendable {
+        let wrapTicks: Int64
+        let timeBaseSeconds: Double
+        private(set) var lifting = false
+
+        init(wrapTicks: Int64, timeBaseSeconds: Double) {
+            self.wrapTicks = wrapTicks
+            self.timeBaseSeconds = timeBaseSeconds
+        }
+
+        /// The (pts, dts) pair to use.
+        mutating func lift(pts: Int64, dts: Int64) -> (pts: Int64, dts: Int64) {
+            guard wrapTicks > 0, timeBaseSeconds > 0 else { return (pts, dts) }
+            // Decode order is monotonic; presentation order is not.
+            let order = dts != Int64.min ? dts : pts
+            guard order != Int64.min else { return (pts, dts) }
+            if order >= 0 {
+                lifting = false
+            } else if !lifting, order > -wrapTicks, Double(order) * timeBaseSeconds <= -1 {
+                lifting = true
+            }
+            guard lifting else { return (pts, dts) }
+            func lifted(_ t: Int64) -> Int64 { t != Int64.min && t < 0 && t > -wrapTicks ? t + wrapTicks : t }
+            return (lifted(pts), lifted(dts))
+        }
     }
 
     func offsetSeconds(for stream: Stream) -> Double {

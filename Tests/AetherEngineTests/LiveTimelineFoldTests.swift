@@ -134,9 +134,9 @@ struct LiveTimelineFoldTests {
     @Test("a join just before the 33-bit wrap is lifted back onto the source clock, and the wrap seams")
     func wrapOffsetJoin() {
         let wrap = Int64(1) << 33, tb = 1.0 / 90000
+        var lift = LiveTimelineFold.WrapOffsetLift(wrapTicks: wrap, timeBaseSeconds: tb)
         // libavformat's SUB_OFFSET: 20 s before the wrap reads as -20 s.
-        let lifted = LiveTimelineFold.liftedFromWrapOffset(pts: -1_800_000, dts: -1_803_003, wrapTicks: wrap,
-                                                           timeBaseSeconds: tb)
+        let lifted = lift.lift(pts: -1_800_000, dts: -1_803_003)
         #expect(lifted.pts == wrap - 1_800_000)
         #expect(lifted.dts == wrap - 1_803_003)
         // The fold then sees the wrap as one backward seam and keeps the timeline running.
@@ -147,19 +147,44 @@ struct LiveTimelineFoldTests {
         #expect(abs(fold.offsetSeconds(for: .video) + Double(wrap) * tb - 19.1) < 0.05)
     }
 
+    @Test("a lifted run stays lifted through the last second before the wrap, with reordered frames, and seams once")
+    func wrapOffsetRunSeamsOnce() {
+        let wrap = Int64(1) << 33, tb = 1.0 / 90000, frame: Int64 = 3003
+        var lift = LiveTimelineFold.WrapOffsetLift(wrapTicks: wrap, timeBaseSeconds: tb)
+        var fold = LiveTimelineFold()
+        var seams = 0
+        // Three seconds from -2 s to +1 s, B-frames: presentation two frames after decode, every other one swapped.
+        var dts: Int64 = -180_000
+        var i = 0
+        while dts < 90_000 {
+            let pts = dts + (i % 2 == 0 ? 2 * frame : frame)
+            let out = lift.lift(pts: pts, dts: dts)
+            if fold.observe(.video, rawSeconds: Double(out.dts) * tb) != nil { seams += 1 }
+            if dts < 0 {
+                #expect(out.dts == dts + wrap)
+                if pts < 0 { #expect(out.pts == pts + wrap) } else { #expect(out.pts == pts) }
+            } else {
+                #expect(out == (pts: pts, dts: dts))
+            }
+            dts += frame
+            i += 1
+        }
+        #expect(seams == 1)
+        #expect(!lift.lifting)
+    }
+
     @Test("timestamps just below zero, no wrap or nothing to lift, are left alone")
     func wrapOffsetLeavesTheRest() {
         let wrap = Int64(1) << 33, tb = 1.0 / 90000
         // A stream that starts at zero: a decode time two frames below it.
-        #expect(LiveTimelineFold.liftedFromWrapOffset(pts: 3003, dts: -6006, wrapTicks: wrap, timeBaseSeconds: tb)
-                == (pts: 3003, dts: -6006))
-        #expect(LiveTimelineFold.liftedFromWrapOffset(pts: -6006, dts: -9009, wrapTicks: wrap, timeBaseSeconds: tb)
-                == (pts: -6006, dts: -9009))
+        var startsAtZero = LiveTimelineFold.WrapOffsetLift(wrapTicks: wrap, timeBaseSeconds: tb)
+        #expect(startsAtZero.lift(pts: 3003, dts: -6006) == (pts: 3003, dts: -6006))
+        #expect(startsAtZero.lift(pts: -6006, dts: -9009) == (pts: -6006, dts: -9009))
         // No wrap (Matroska, or not live).
-        #expect(LiveTimelineFold.liftedFromWrapOffset(pts: -1_800_000, dts: -1_800_000, wrapTicks: 0, timeBaseSeconds: tb)
-                == (pts: -1_800_000, dts: -1_800_000))
-        #expect(LiveTimelineFold.liftedFromWrapOffset(pts: Int64.min, dts: Int64.min, wrapTicks: wrap, timeBaseSeconds: tb)
-                == (pts: Int64.min, dts: Int64.min))
+        var noWrap = LiveTimelineFold.WrapOffsetLift(wrapTicks: 0, timeBaseSeconds: tb)
+        #expect(noWrap.lift(pts: -1_800_000, dts: -1_800_000) == (pts: -1_800_000, dts: -1_800_000))
+        var missing = LiveTimelineFold.WrapOffsetLift(wrapTicks: wrap, timeBaseSeconds: tb)
+        #expect(missing.lift(pts: Int64.min, dts: Int64.min) == (pts: Int64.min, dts: Int64.min))
     }
 
     @Test("jumps under the threshold are content, not seams")
