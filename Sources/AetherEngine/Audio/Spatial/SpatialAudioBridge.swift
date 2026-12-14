@@ -438,13 +438,15 @@ final class SpatialAudioBridge: AudioTranscodingBridge, @unchecked Sendable {
         consecutiveFeedFailures = 0
     }
 
-    func noteTimelineJump(deltaSeconds: Double) {
+    @discardableResult
+    func noteTimelineJump(deltaSeconds: Double) -> Double {
         opLock.lock()
         defer { opLock.unlock() }
-        guard deltaSeconds > 0, let start = encoderStartFrame else { return }
+        guard deltaSeconds > 0, let start = encoderStartFrame else { return 0 }
         let frames = Int64((deltaSeconds * Double(Self.sampleRate)).rounded())
         encoderStartFrame = start + frames
         sink.shift(by: frames)
+        return deltaSeconds
     }
 
     func close() {
