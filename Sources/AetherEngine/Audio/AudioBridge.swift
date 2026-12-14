@@ -1176,10 +1176,14 @@ final class AudioBridge: @unchecked Sendable {
     /// overlap, or a stream that rewound further than the picture) drops that much decoded sound before
     /// the encoder instead, up to `maxTimelineDropSeconds`. Called on the pump thread (same as feed). FIFO
     /// leftover (< one frame) is stamped post-jump; that error is one-shot, bounded by one frame (~32 ms).
-    func noteTimelineJump(deltaSeconds: Double) {
+    /// Returns the seconds the bridge applied: all of `deltaSeconds`, or `-maxTimelineDropSeconds` when a
+    /// backward jump is past the cap, or 0 when it applied nothing. The producer keeps whatever was not
+    /// applied in its audio shift, so the next seam measures it again.
+    @discardableResult
+    func noteTimelineJump(deltaSeconds: Double) -> Double {
         opLock.lock()
         defer { opLock.unlock() }
-        guard encoderTimeBase.den > 0, deltaSeconds != 0, deltaSeconds.isFinite else { return }
+        guard encoderTimeBase.den > 0, deltaSeconds != 0, deltaSeconds.isFinite else { return 0 }
         if deltaSeconds < 0 {
             let seconds = min(-deltaSeconds, Self.maxTimelineDropSeconds)
             let samples = Int64((seconds * Double(encoderTimeBase.den) / Double(max(encoderTimeBase.num, 1))).rounded())
@@ -1190,7 +1194,7 @@ final class AudioBridge: @unchecked Sendable {
                 + (seconds < -deltaSeconds ? " (capped at \(Self.maxTimelineDropSeconds) s)" : ""),
                 category: .session
             )
-            return
+            return -seconds
         }
         let samples = Int64((deltaSeconds * Double(encoderTimeBase.den)).rounded())
         nextEncoderPTS += samples
@@ -1199,6 +1203,7 @@ final class AudioBridge: @unchecked Sendable {
             + "(\(samples) samples) at encoder pts \(nextEncoderPTS)",
             category: .session
         )
+        return deltaSeconds
     }
 
     /// Replace the encoder with a freshly opened one of identical configuration. The muxer holds

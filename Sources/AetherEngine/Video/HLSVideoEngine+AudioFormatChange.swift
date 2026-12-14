@@ -60,42 +60,57 @@ extension HLSVideoEngine {
         }
     }
 
-    func handleLiveAudioFormatChange(_ prod: HLSSegmentProducer, format: AudioBitstreamFormat) {
-        guard isLiveSession, let dem = demuxer, let old = savedAudioConfig, old.bridge == nil,
-              sideAudioDemuxer == nil, let stream = dem.stream(at: old.sourceStreamIndex),
-              let owned = OwnedCodecParameters(copying: stream.pointee.codecpar) else {
+    /// `streamIndex` is the stream the producer was reading when it saw the change, which an audio
+    /// follow may have moved off the one the session bound at load.
+    func handleLiveAudioFormatChange(_ prod: HLSSegmentProducer, format: AudioBitstreamFormat, streamIndex: Int32) {
+        // Teardown clears `producer` and `demuxer` under the lock: read the stream only while this
+        // producer is still the session's, and keep a copy of its parameters.
+        restartLock.lock()
+        let current = producer === prod
+        let old = savedAudioConfig
+        var owned: OwnedCodecParameters?
+        var timeBase = AVRational(num: 0, den: 1)
+        if current, isLiveSession, let dem = demuxer, let old, old.bridge == nil, sideAudioDemuxer == nil,
+           let stream = dem.stream(at: streamIndex) {
+            owned = OwnedCodecParameters(copying: stream.pointee.codecpar)
+            timeBase = stream.pointee.time_base
+        }
+        restartLock.unlock()
+        guard current else { return }
+        guard let old, let owned else {
             EngineLog.emit("[HLSVideoEngine] live audio format change to \(format) cannot be rebuilt here; "
                            + "treating it as a muxer failure", category: .session)
             handleLiveMuxerFailure(prod)
             return
         }
         Self.patchCodecParameters(owned.ptr, for: format)
-        let timeBase = stream.pointee.time_base
         let config: HLSSegmentProducer.AudioConfig
         let label: String
+        let delivery: AudioDelivery
+        var bridge: AudioBridge?
         if Self.streamCopiesChangedFormat(format) {
             let stripAdts = Self.prepareAACForFMP4(owned.ptr)
             config = HLSSegmentProducer.AudioConfig(
                 codecpar: UnsafePointer(owned.ptr), timeBase: timeBase,
-                sourceStreamIndex: old.sourceStreamIndex, inputTimeBase: timeBase, sourceTimeBase: timeBase,
+                sourceStreamIndex: streamIndex, inputTimeBase: timeBase, sourceTimeBase: timeBase,
                 bridge: nil, stripAacAdts: stripAdts, language: old.language)
             label = "\(format) stream copy"
-            audioDelivery = .streamCopy
+            delivery = .streamCopy
         } else {
             do {
-                let bridge = try AudioBridge(srcCodecpar: owned.ptr, srcTimeBase: timeBase,
-                                             mode: audioBridgeMode, forcedEncoder: nil, shaping: audioShaping)
-                guard let cp = bridge.encoderCodecpar else {
-                    bridge.close()
+                let made = try AudioBridge(srcCodecpar: owned.ptr, srcTimeBase: timeBase,
+                                           mode: audioBridgeMode, forcedEncoder: nil, shaping: audioShaping)
+                guard let cp = made.encoderCodecpar else {
+                    made.close()
                     throw HLSVideoEngineError.openFailed(reason: "bridge has no encoder parameters")
                 }
                 config = HLSSegmentProducer.AudioConfig(
-                    codecpar: cp, timeBase: bridge.encoderTimeBase,
-                    sourceStreamIndex: old.sourceStreamIndex, inputTimeBase: bridge.encoderTimeBase,
-                    sourceTimeBase: timeBase, bridge: bridge, language: old.language)
-                audioBridge = bridge
-                label = "\(format) → \(bridge.outputCodecID == AV_CODEC_ID_EAC3 ? "EAC3" : "FLAC") bridge"
-                audioDelivery = .bridged
+                    codecpar: cp, timeBase: made.encoderTimeBase,
+                    sourceStreamIndex: streamIndex, inputTimeBase: made.encoderTimeBase,
+                    sourceTimeBase: timeBase, bridge: made, language: old.language)
+                bridge = made
+                label = "\(format) → \(made.outputCodecID == AV_CODEC_ID_EAC3 ? "EAC3" : "FLAC") bridge"
+                delivery = .bridged
             } catch {
                 EngineLog.emit("[HLSVideoEngine] live audio format change to \(format): no bridge (\(error)); "
                                + "treating it as a muxer failure", category: .session)
@@ -103,9 +118,16 @@ extension HLSVideoEngine {
                 return
             }
         }
-        ownedCodecParams.append(owned)
         restartLock.lock()
+        guard producer === prod else {
+            // Torn down while the route was built: the new route belongs to nobody.
+            restartLock.unlock()
+            bridge?.close()
+            return
+        }
+        ownedCodecParams.append(owned)
         savedAudioConfig = config
+        if let bridge { audioBridge = bridge }
         // A moov prime belongs to the old format's sample entry (AE#222); the new producer finds its own.
         sessionAudioMoovPrimeFrame = nil
         let rate = Int64(owned.ptr.pointee.sample_rate)
@@ -114,6 +136,7 @@ extension HLSVideoEngine {
             audioFallbackDurationPts = max(1, frame * Int64(timeBase.den) / (rate * Int64(timeBase.num)))
         }
         restartLock.unlock()
+        audioDelivery = delivery
         audioPipelineDescription = label
         liveAudioFormatChanges += 1
         EngineLog.emit("[HLSVideoEngine] live audio format change #\(liveAudioFormatChanges): \(label); "

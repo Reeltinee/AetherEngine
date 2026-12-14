@@ -80,4 +80,18 @@ struct BridgeBackwardJumpTests {
         #expect(abs((plain - dropped) - AudioBridge.maxTimelineDropSeconds) < 0.01,
                 "plain \(plain) s, after the jump \(dropped) s")
     }
+
+    @Test("the producer keeps what a capped drop left over, so the next seam measures it again")
+    func cappedShiftKeepsTheRest() {
+        let tb = 1.0 / 90000
+        // Asked for -40 s, the bridge applied -3 s: the shift moves 3 s of the way.
+        let from: Int64 = 9_000_000, toward = from + 3_600_000
+        let shift = HLSSegmentProducer.shiftAfterBridgeJump(
+            from: from, toward: toward, requestedTicks: from - toward,
+            appliedSeconds: -AudioBridge.maxTimelineDropSeconds, timeBaseSeconds: tb)
+        #expect(shift == from + 270_000)
+        // All of it applied: the video-derived shift.
+        #expect(HLSSegmentProducer.shiftAfterBridgeJump(from: from, toward: from + 45_000, requestedTicks: -45_000,
+                                                        appliedSeconds: -0.5, timeBaseSeconds: tb) == from + 45_000)
+    }
 }

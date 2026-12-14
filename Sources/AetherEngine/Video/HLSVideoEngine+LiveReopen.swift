@@ -291,8 +291,8 @@ extension HLSVideoEngine {
             handleAudioSampleEntryPrimeNeeded(prod)
             return
         }
-        if case .audioFormatChanged(let format) = reason {
-            handleLiveAudioFormatChange(prod, format: format)
+        if case .audioFormatChanged(let format, let streamIndex) = reason {
+            handleLiveAudioFormatChange(prod, format: format, streamIndex: streamIndex)
             return
         }
         if case .avOutOfStep(let verdict) = reason, !handleLiveAVWatchdogVerdict(prod, verdict) {
