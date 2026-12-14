@@ -53,6 +53,11 @@ the public-API contract.
   A stream-copied AC-3 or E-AC-3 track now takes frames of its own codec from the new PID, and a bridged track any
   frame it can read.
 
+- **A live A/V watchdog on the native route.** Nothing noticed sound that had left the picture while segments kept
+  coming. The producer now stops when written sound sits more than 1.5 s from the picture for 6 s (the session rebuilds
+  it in place, re-gating the sound) or when sound that had flowed is missing for 8 s of picture (the session reopens
+  the source). Two recoveries a session, then it switches itself off.
+
 ### Diagnostics
 
 - **`AETHER_SERVED_DUMP=<dir>` copies what the loopback server delivers.** One directory per server with each init,

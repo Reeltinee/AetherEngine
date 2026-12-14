@@ -465,6 +465,13 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// drift; absolute re-anchoring zeroes that. `pendingAudioInheritSeamOut` waits for audio's boundary
     /// packet (video usually crosses first). `lastIndependentAudioRebase` handles audio-first interleave.
     /// All pairing state expires after `rebasePairingWindowSeconds`.
+    /// Live only, and nil once the session has spent its watchdog recoveries (`avWatchdogEnabled`).
+    private lazy var avWatchdog: LiveAVWatchdog? = isLive && avWatchdogEnabled ? LiveAVWatchdog() : nil
+    /// Set by the session before `start()`.
+    var avWatchdogEnabled = true
+    /// A verdict reached inside a write, acted on at the read loop's next turn.
+    private var avWatchdogVerdict: LiveAVWatchdog.Verdict?
+
     private var pendingAudioInheritSeamOut: (seamOutAudioTb: Int64, videoBoundarySrcAudioTb: Int64, at: Date)? = nil
     private var lastIndependentAudioRebase: (boundarySrcDts: Int64, at: Date)? = nil
     private var pendingAudioShiftOverride: (seamOutAudioTb: Int64, boundarySrcDts: Int64,
@@ -1521,6 +1528,8 @@ final class HLSSegmentProducer: @unchecked Sendable {
         /// from the old format cannot describe them. The host rebuilds the audio route for the new
         /// format and the producer in place behind a versioned init.
         case audioFormatChanged(AudioBitstreamFormat)
+        /// Live: `LiveAVWatchdog` found the written sound out of step with the picture, or starved.
+        case avOutOfStep(LiveAVWatchdog.Verdict)
 
         var description: String {
             switch self {
@@ -1536,6 +1545,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
             case .backpressureWedge: return "backpressureWedge"
             case .decryptionRefused(let kind): return "decryptionRefused(\(kind.rawValue))"
             case .audioFormatChanged(let format): return "audioFormatChanged(\(format))"
+            case .avOutOfStep(let verdict): return "avOutOfStep(\(verdict))"
             }
         }
     }
@@ -4370,6 +4380,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
                         }
                         videoShiftPts = newShift
                         audioFollowSeamSinceBound = true
+                        avWatchdog?.reset()
                         lastVideoSourceDts = packet.pointee.dts - 1  // dts-1 so monotonic gate is a no-op for this packet
                         // Re-anchor leading-B-frame gate to the new program (otherwise every reset-timeline packet drops).
                         if packet.pointee.pts != Int64.min {
@@ -4508,6 +4519,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
                         )
                         audioShiftPts = newShift
                         lastAudioSourceDts = packet.pointee.dts - 1
+                        avWatchdog?.reset()
                     } else if let override_ = pendingAudioShiftOverride {
                         // Video rebase arrived after audio rebased independently; correct toward video-derived value.
                         pendingAudioShiftOverride = nil
@@ -5295,6 +5307,12 @@ final class HLSSegmentProducer: @unchecked Sendable {
                             finalizeAndWriteVideo(prev, nextDts: packet.pointee.dts, muxer: muxer,
                                                   sourceMetadata: pendingVideoMetadata)
                             bumpPacketsWritten()
+                            if let verdict = avWatchdogVerdict {
+                                pendingVideoPkt = nil
+                                EngineLog.emit("[HLSSegmentProducer] live A/V watchdog: \(verdict)", category: .session)
+                                exitReason = .avOutOfStep(verdict)
+                                break readLoop
+                            }
                         } else {
                             var pkt: UnsafeMutablePointer<AVPacket>? = prev
                             trackedPacketFree(&pkt)
@@ -5531,7 +5549,11 @@ final class HLSSegmentProducer: @unchecked Sendable {
             fp.pointee.stream_index = muxer.audioOutputStreamIndex
             av_packet_rescale_ts(fp, audio.inputTimeBase, muxer.muxerAudioTimeBase)
             let prime = copyAudioPrimeCandidate(fp)
-            if muxer.writePacket(fp).rc >= 0, let prime {
+            let writtenSeconds = fp.pointee.dts != Int64.min
+                ? Double(fp.pointee.dts) * av_q2d(muxer.muxerAudioTimeBase) : Double.nan
+            let wrote = muxer.writePacket(fp).rc >= 0
+            if wrote { avWatchdog?.noteAudio(outputSeconds: writtenSeconds) }
+            if wrote, let prime {
                 audioMoovPrimeFrame = prime
             }
         }
@@ -6019,8 +6041,13 @@ final class HLSSegmentProducer: @unchecked Sendable {
         // Read before the write, which hands the packet to libavformat.
         let sampleEnd = packet.pointee.dts != Int64.min && packet.pointee.duration > 0
             ? (muxer.currentSegmentIndex, packet.pointee.dts &+ packet.pointee.duration) : nil
+        let writtenSeconds = packet.pointee.dts != Int64.min
+            ? Double(packet.pointee.dts) * av_q2d(muxer.muxerVideoTimeBase) : Double.nan
         let write = muxer.writePacket(packet)
         if write.rc >= 0 { lastVideoSampleEnd = sampleEnd }
+        if write.rc >= 0, avWatchdogVerdict == nil, let verdict = avWatchdog?.noteVideo(outputSeconds: writtenSeconds) {
+            avWatchdogVerdict = verdict
+        }
         if write.rc < 0, !loggedVideoWriteFailure {
             // #369: this rc used to be dropped on the floor; the field failure (movenc rejecting a
             // wrap-scale sample duration) was only findable through libav's own stderr line.
@@ -6128,6 +6155,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
         let corrupt = (packet.pointee.flags & AV_PKT_FLAG_CORRUPT) != 0
         let wroteAudio = muxer.writePacket(packet).rc >= 0
         if wroteAudio, dts != Int64.min { audioCadence?.noteWritten(dts: dts) }
+        if wroteAudio, dts != Int64.min { avWatchdog?.noteAudio(outputSeconds: Double(dts) * av_q2d(muxer.muxerAudioTimeBase)) }
         if wroteAudio, let prime {
             audioMoovPrimeFrame = prime
             noteMuxedAudioLayout(prime, corrupt: corrupt)

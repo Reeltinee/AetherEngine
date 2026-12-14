@@ -1226,6 +1226,12 @@ public final class HLSVideoEngine: @unchecked Sendable {
     var sessionAudioMoovPrimeFrame: [UInt8]?
     /// Live audio format changes on the same PID this session rebuilt for (`handleLiveAudioFormatChange`).
     var liveAudioFormatChanges = 0
+    /// Recoveries `LiveAVWatchdog` has asked for this session. After `maxLiveAVWatchdogRecoveries` the
+    /// watchdog is switched off for the rest of the session, so a source whose sound is simply off can
+    /// never put it into a rebuild or reconnect loop.
+    var liveAVWatchdogRecoveries = 0
+    var liveAVWatchdogEnabled = true
+    static let maxLiveAVWatchdogRecoveries = 2
     /// AE#366: a producer searched the whole source for a frame that can build the audio sample
     /// entry and found none. Structural (never set from a read failure), so the session stops paying
     /// for the search on every later revive attempt.
@@ -4749,6 +4755,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
         prod.playedMediaLedger = playedMediaLedger
         prod.jocObjectsProbe = jocObjectsProbe
         prod.sourceAnnouncesDiscontinuities = liveSourceAnnouncesDiscontinuities
+        prod.avWatchdogEnabled = liveAVWatchdogEnabled
         prod.onFirstHDR10PlusDetected = { [weak self] in
             self?.notifyHDR10PlusOnce()
         }
