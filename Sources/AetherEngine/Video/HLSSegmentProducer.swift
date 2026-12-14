@@ -1527,7 +1527,8 @@ final class HLSSegmentProducer: @unchecked Sendable {
         /// switch upstream: AC-3 to AAC, or AAC-LC to HE-AAC at another rate). The sample entry written
         /// from the old format cannot describe them. The host rebuilds the audio route for the new
         /// format and the producer in place behind a versioned init.
-        case audioFormatChanged(AudioBitstreamFormat)
+        /// The format, and the source stream it was read on (an audio follow can have moved it).
+        case audioFormatChanged(AudioBitstreamFormat, streamIndex: Int32)
         /// Live: `LiveAVWatchdog` found the written sound out of step with the picture, or starved.
         case avOutOfStep(LiveAVWatchdog.Verdict)
 
@@ -1544,7 +1545,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
             case .segmentStall: return "segmentStall"
             case .backpressureWedge: return "backpressureWedge"
             case .decryptionRefused(let kind): return "decryptionRefused(\(kind.rawValue))"
-            case .audioFormatChanged(let format): return "audioFormatChanged(\(format))"
+            case .audioFormatChanged(let format, let index): return "audioFormatChanged(\(format), stream \(index))"
             case .avOutOfStep(let verdict): return "avOutOfStep(\(verdict))"
             }
         }
@@ -2191,6 +2192,17 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// header sniff reads will do. A stream-copied ADTS track needs frames matching its AudioSpecificConfig.
     /// A stream-copied AC-3 or E-AC-3 track takes frames of its own codec: the AC-3 sample entry follows
     /// the frames' layout on its own path, and E-AC-3's dec3 describes the stream.
+    /// The audio shift a bridged track is on after `AudioBridge.noteTimelineJump` applied `appliedSeconds`
+    /// of a `requestedTicks` jump from `from` toward `toward`: `toward` when all of it was applied, and
+    /// only the applied part of the way when the bridge capped a backward drop.
+    static func shiftAfterBridgeJump(from: Int64, toward: Int64, requestedTicks: Int64, appliedSeconds: Double,
+                                     timeBaseSeconds: Double) -> Int64 {
+        guard timeBaseSeconds > 0, requestedTicks != 0 else { return toward }
+        let appliedTicks = Int64((appliedSeconds / timeBaseSeconds).rounded())
+        if abs(appliedTicks - requestedTicks) <= 1 { return toward }
+        return SourceTimestampBounds.difference(from, appliedTicks)
+    }
+
     static func audioFollowCompatible(_ frame: UnsafeRawBufferPointer, boundCodec: AVCodecID, bridged: Bool,
                                       stripsADTS: Bool, asc: UnsafeRawBufferPointer?) -> Bool {
         let sniffed = AudioBitstreamFormat.sniff(frame)
@@ -4202,7 +4214,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
                                 + "(stream copy of \(String(cString: avcodec_get_name(audio.codecpar.pointee.codec_id)))); "
                                 + "handing the audio route back to the session",
                                 category: .session)
-                            exitReason = .audioFormatChanged(changed)
+                            exitReason = .audioFormatChanged(changed, streamIndex: audio.sourceStreamIndex)
                             break readLoop
                         }
                     }
@@ -4473,13 +4485,16 @@ final class HLSSegmentProducer: @unchecked Sendable {
                                 let driftTicks = SourceTimestampBounds.difference(measuredShift, candidate)
                                 let tbSec = tb.den > 0
                                     ? Double(tb.num) / Double(tb.den) : 0
-                                bridge.noteTimelineJump(
+                                let applied = bridge.noteTimelineJump(
                                     deltaSeconds: Double(driftTicks) * tbSec
                                 )
-                                // The bridge's output now follows the video-derived shift. Keeping the
-                                // measured one made the next seam measure the same residual again and jump
-                                // the bridge twice (sound 2 s late after an early stop, then 4 s).
-                                newShift = candidate
+                                // The bridge's output now follows the video-derived shift, as far as it
+                                // applied the jump. Keeping the measured one made the next seam measure the
+                                // same residual again and jump the bridge twice (sound 2 s late after an early
+                                // stop, then 4 s); what a capped drop left over stays for the next seam.
+                                newShift = Self.shiftAfterBridgeJump(from: measuredShift, toward: candidate,
+                                                                     requestedTicks: driftTicks, appliedSeconds: applied,
+                                                                     timeBaseSeconds: tbSec)
                                 inherited = true
                             } else {
                                 // Stream-copy: apply candidate verbatim (absolute, not clamped to lastOutputDts).
@@ -4535,7 +4550,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
                                 let driftTicks = SourceTimestampBounds.difference(audioShiftPts, derivedShift)
                                 let tbSec = tb.den > 0
                                     ? Double(tb.num) / Double(tb.den) : 0
-                                bridge.noteTimelineJump(
+                                let applied = bridge.noteTimelineJump(
                                     deltaSeconds: Double(driftTicks) * tbSec
                                 )
                                 EngineLog.emit(
@@ -4543,7 +4558,9 @@ final class HLSSegmentProducer: @unchecked Sendable {
                                     category: .session
                                 )
                                 // As above: the next seam measures from where the bridge now is.
-                                audioShiftPts = derivedShift
+                                audioShiftPts = Self.shiftAfterBridgeJump(from: audioShiftPts, toward: derivedShift,
+                                                                          requestedTicks: driftTicks, appliedSeconds: applied,
+                                                                          timeBaseSeconds: tbSec)
                             } else {
                                 // Stream-copy: apply seam-derived shift; sub-frame overlap left to OutputTimestampSanitizer;
                                 // only > 0.5 s overlap re-anchors.
