@@ -19,6 +19,10 @@ the public-API contract.
 
 ### Fixed
 
+- **A live clock that steps back about a second keeps sound and picture together.** Steps back up to 0.5 s
+  are repaired in place and steps of 1.5 s or more start a new timeline, but anything in between reached
+  the muxer as-is: negative frame durations and lost presentation times, and the sound half a second off
+  the picture from there on. Every step back past the 0.5 s repair now starts a new timeline.
 - **A live channel the native route cannot play moves to the software path.** The engine plays a live
   HLS URL through its own ingest, which reads forward only, so the session refused every rebuild in place,
   and with it the software path: AE#627's escalation for a live join with no entry point the native route

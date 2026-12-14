@@ -331,9 +331,15 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// Forward discontinuity threshold. Distinct from NOPTS-dts repair (+1 tick scale); only fires on genuine multi-second leaps.
     static let discontinuityThresholdSeconds: Double = 10.0
 
-    /// Tighter backward threshold (1.5 s) because any backward leap past the 0.5 s monotonic-glitch ceiling is a program boundary.
+    /// Backward steps up to this far are timestamp glitches the monotonic gate repairs in place (MKV B-frame
+    /// dts reconstruction after NOPTS repair). Anything farther back is left to the timeline rebase.
+    static let monotonicGlitchCeilingSeconds: Double = 0.5
+
+    /// Backward threshold: the monotonic-glitch ceiling, because any backward leap past it is a program boundary.
     /// 10 s symmetric threshold left a dead zone for short SSAI bumpers (~5 s reset); audio stutter resulted.
-    static let discontinuityBackwardThresholdSeconds: Double = 1.5
+    /// It was 1.5 s, which still left one: a 1 s step back reached the muxer as-is, and movenc wrote negative
+    /// durations and dropped presentation times (sound and picture apart by half a second from there on).
+    static let discontinuityBackwardThresholdSeconds: Double = monotonicGlitchCeilingSeconds
 
     /// #368: rebase math of the video-stream timeline rebase; pure so the 2^33 chunk-seam wrap can be
     /// pinned in a unit test against the device trace. Output dts continues one fallback frame past
@@ -4649,7 +4655,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
                 // otherwise drop the packet (at most one leading B-frame per CRA). Large backward jumps are program
                 // boundaries and are left to the timeline rebase; bumping them caused cutter-wedge reloads + A/V drift.
                 let monoGlitchVideoTicks = sourceVideoTbSeconds > 0
-                    ? Int64(0.5 / sourceVideoTbSeconds) : Int64.max
+                    ? Int64(Self.monotonicGlitchCeilingSeconds / sourceVideoTbSeconds) : Int64.max
                 if isVideoPkt, lastVideoSourceDts != Int64.min,
                    packet.pointee.dts != Int64.min,
                    packet.pointee.dts <= lastVideoSourceDts,
@@ -4686,7 +4692,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
                 let monoGlitchAudioTicks: Int64 = {
                     let tb = audioConfig?.sourceTimeBase
                     guard let tb, tb.num > 0, tb.den > 0 else { return monoGlitchVideoTicks }
-                    return Int64(0.5 * Double(tb.den) / Double(tb.num))
+                    return Int64(Self.monotonicGlitchCeilingSeconds * Double(tb.den) / Double(tb.num))
                 }()
                 if isAudioPkt, lastAudioSourceDts != Int64.min,
                    packet.pointee.dts != Int64.min,
