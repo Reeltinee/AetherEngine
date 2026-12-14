@@ -17,6 +17,25 @@ the public-API contract.
   not be told apart from a missing codec. A `#1281 subtitle decoder refused` line now names the step and, for an open
   that failed, FFmpeg's error text. At most one line per stream and reason every 30 s.
 
+### Fixed
+
+- **A live channel whose audio codec changes on the same PID keeps its sound.** An upstream proxy that moves to
+  another provider can switch AC-3 to AAC-LC (or AAC-LC to HE-AAC) without a new PID, and with or without a new PMT.
+  Every path played on with the old decoder or the old sample entry, and the sound stopped. The packet headers now
+  decide: after three packets in a row of a new format, the software decoder and the AudioBridge replace their
+  decoder, and the native stream copy rebuilds its producer in place behind a versioned init, copying AC-3, E-AC-3
+  and AAC-LC at 32 kHz or more and bridging the rest.
+- **Sound that stopped before the picture at a live seam no longer comes back 2 s off.** On the software path each
+  stream estimated its own offset across a timestamp jump, and a stream that had stopped early (sound gone 2 s before
+  the picture at an outage) kept the stretch it missed as a permanent A/V offset. Both streams now share one offset
+  per seam, the estimate of the stream that ran later before it.
+
+### Diagnostics
+
+- **`AETHER_SERVED_DUMP=<dir>` copies what the loopback server delivers.** One directory per server with each init,
+  the media playlist and every segment, plus `segments.tsv` (index, init version, discontinuity, duration), so a
+  harness can score A/V sync from the bytes AVPlayer actually received.
+
 ## [7.83.0] - 2026-12-14
 
 ### Added
