@@ -483,6 +483,14 @@ final class HLSSegmentProducer: @unchecked Sendable {
     private var silenceKeeperLogged = false
     private var silenceKeeperOverlapLogged = false
     private var starvationAcceptedLogged = false
+    /// The output time of the last picture written, for `audioReturnsOnRunningClock`.
+    private var lastWrittenVideoOutputSeconds = Double.nan
+
+    /// Sound returning within the keeper's lead of the picture is on the picture's clock.
+    static func audioReturnsOnRunningClock(outputSeconds: Double, pictureSeconds: Double) -> Bool {
+        guard outputSeconds.isFinite, pictureSeconds.isFinite else { return false }
+        return abs(outputSeconds - pictureSeconds) <= silenceKeeperLeadSeconds + silenceKeeperMarginSeconds
+    }
 
     private var pendingAudioInheritSeamOut: (seamOutAudioTb: Int64, videoBoundarySrcAudioTb: Int64, at: Date)? = nil
     private var lastIndependentAudioRebase: (boundarySrcDts: Int64, at: Date)? = nil
@@ -2212,6 +2220,20 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// The audio shift a bridged track is on after `AudioBridge.noteTimelineJump` applied `appliedSeconds`
     /// of a `requestedTicks` jump from `from` toward `toward`: `toward` when all of it was applied, and
     /// only the applied part of the way when the bridge capped a backward drop.
+    /// A bridge's share of a seam's residual. The bridge is fed rebased timestamps, so on live, where it
+    /// fills gaps shorter than a seam, a forward residual in that range is already a gap it will fill:
+    /// jumping its counter too counted the residual twice. Returns what was or will be applied.
+    private func bridgeTimelineJump(_ bridge: any AudioTranscodingBridge, deltaSeconds: Double) -> Double {
+        if Self.bridgeFillCoversJump(live: isLive, channelBridge: bridge is AudioBridge, deltaSeconds: deltaSeconds) {
+            return deltaSeconds
+        }
+        return bridge.noteTimelineJump(deltaSeconds: deltaSeconds)
+    }
+
+    static func bridgeFillCoversJump(live: Bool, channelBridge: Bool, deltaSeconds: Double) -> Bool {
+        live && channelBridge && deltaSeconds >= audioHoleThresholdSeconds && deltaSeconds <= liveAudioHoleLimitSeconds
+    }
+
     static func shiftAfterBridgeJump(from: Int64, toward: Int64, requestedTicks: Int64, appliedSeconds: Double,
                                      timeBaseSeconds: Double) -> Int64 {
         guard timeBaseSeconds > 0, requestedTicks != 0 else { return toward }
@@ -2265,6 +2287,9 @@ final class HLSSegmentProducer: @unchecked Sendable {
                   })
         else {
             if audioFollowRefusalLogged.insert(candidate).inserted {
+                // Sound the producer cannot follow turned up: a starvation it had accepted is a verdict
+                // again, so the session reopens and the fresh probe finds this stream.
+                avWatchdog?.withdrawStarvationAcceptance()
                 EngineLog.emit(
                     "[HLSSegmentProducer] audio on stream \(candidate) not followed: the bound track "
                     + "(stream \(audio.sourceStreamIndex)) is \(audio.bridge == nil ? "stream-copy" : "bridged")"
@@ -4464,7 +4489,15 @@ final class HLSSegmentProducer: @unchecked Sendable {
                     let thresholdTicks = tb.num > 0
                         ? Int64(thresholdSeconds * Double(tb.den) / Double(tb.num))
                         : Int64.max
-                    if abs(jumpTicks) >= thresholdTicks {
+                    // Sound back from an outage the silence keeper covered, on the clock the picture still
+                    // runs on: the jump is the outage, not a seam. Rebased, it landed on the last real sound,
+                    // inside the kept silence, and was dropped for as long as the keeper ran on.
+                    let returnsOnRunningClock = silenceKeptUntil != Int64.min && jumpTicks > 0
+                        && Self.audioReturnsOnRunningClock(
+                            outputSeconds: Double(SourceTimestampBounds.difference(packet.pointee.dts, audioShiftPts))
+                                * (tb.den > 0 ? Double(tb.num) / Double(tb.den) : 0),
+                            pictureSeconds: lastWrittenVideoOutputSeconds)
+                    if abs(jumpTicks) >= thresholdTicks, !returnsOnRunningClock {
                         if isSourceReplay(newDts: packet.pointee.dts,
                                           jumpTicks: jumpTicks,
                                           firstSeenDts: firstSeenAudioSourceDts,
@@ -4502,9 +4535,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
                                 let driftTicks = SourceTimestampBounds.difference(measuredShift, candidate)
                                 let tbSec = tb.den > 0
                                     ? Double(tb.num) / Double(tb.den) : 0
-                                let applied = bridge.noteTimelineJump(
-                                    deltaSeconds: Double(driftTicks) * tbSec
-                                )
+                                let applied = bridgeTimelineJump(bridge, deltaSeconds: Double(driftTicks) * tbSec)
                                 // The bridge's output now follows the video-derived shift, as far as it
                                 // applied the jump. Keeping the measured one made the next seam measure the
                                 // same residual again and jump the bridge twice (sound 2 s late after an early
@@ -4567,9 +4598,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
                                 let driftTicks = SourceTimestampBounds.difference(audioShiftPts, derivedShift)
                                 let tbSec = tb.den > 0
                                     ? Double(tb.num) / Double(tb.den) : 0
-                                let applied = bridge.noteTimelineJump(
-                                    deltaSeconds: Double(driftTicks) * tbSec
-                                )
+                                let applied = bridgeTimelineJump(bridge, deltaSeconds: Double(driftTicks) * tbSec)
                                 EngineLog.emit(
                                     "[HLSSegmentProducer] audio rebase corrected via bridge jump (drift=\(driftTicks) ticks)",
                                     category: .session
@@ -6120,7 +6149,10 @@ final class HLSSegmentProducer: @unchecked Sendable {
             ? Double(packet.pointee.dts) * av_q2d(muxer.muxerVideoTimeBase) : Double.nan
         let write = muxer.writePacket(packet)
         if write.rc >= 0 { lastVideoSampleEnd = sampleEnd }
-        if write.rc >= 0, isLive { keepAudioUp(videoSeconds: writtenSeconds, muxer: muxer) }
+        if write.rc >= 0, isLive {
+            if writtenSeconds.isFinite { lastWrittenVideoOutputSeconds = writtenSeconds }
+            keepAudioUp(videoSeconds: writtenSeconds, muxer: muxer)
+        }
         if write.rc >= 0, avWatchdogVerdict == nil, let verdict = avWatchdog?.noteVideo(outputSeconds: writtenSeconds) {
             if case .starved = verdict, silenceKeptUntil != Int64.min, audioFollowRefusalLogged.isEmpty {
                 // No other audio stream turned up that the producer refused to follow, so a reopen's probe
