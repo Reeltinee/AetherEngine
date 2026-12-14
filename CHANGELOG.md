@@ -43,6 +43,11 @@ the public-API contract.
   below zero, and the software host's join and clock stalled at the first frame with the clock never moving. Those
   packets are now lifted back onto the source clock, and the wrap reaches the timeline fold as an ordinary seam.
 
+- **Native live seams keep the sound where the source put it.** At a timestamp jump the stream-copy audio was snapped onto
+  the video's seam, dropping the source's own audio-video spacing at the boundary, so every seam moved the sound
+  (55 ms early on an AAC rewind in the matrix). When both boundaries sit within 1 s of each other on the source clock,
+  the audio now takes the video's shift; an amux creative's audio, a whole clock away, is still snapped.
+
 ### Diagnostics
 
 - **`AETHER_SERVED_DUMP=<dir>` copies what the loopback server delivers.** One directory per server with each init,

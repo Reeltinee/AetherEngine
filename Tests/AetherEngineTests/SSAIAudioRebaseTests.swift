@@ -4,6 +4,7 @@
 // use a different source clock for audio vs video (audio restarts near 2^33, video at 0); copying the
 // video shift verbatim offsets audio ~26 h into the future. Values from the device freeze log.
 import XCTest
+import AetherLibavutil
 @testable import AetherEngine
 
 final class SSAIAudioRebaseTests: XCTestCase {
@@ -56,5 +57,28 @@ final class SSAIAudioRebaseTests: XCTestCase {
         )
         XCTAssertEqual(shift, 8_574_793_592)
         XCTAssertEqual(audioOutput(srcDts: audioBoundarySrcDts, shift: shift), videoSeamOut)
+    }
+
+    // A live seam where both streams jumped on one clock: the source's own audio-video spacing at the
+    // boundary (1080 ticks, 12 ms, from the matrix's jump-back-335 case) survives instead of being snapped
+    // onto the video seam.
+    func testSharedClockSeamKeepsTheSourceSpacing() {
+        let tb = AVRational(num: 1, den: 90000)
+        let videoBoundary: Int64 = 8_885_586_512
+        let audioBoundary: Int64 = 8_885_587_592
+        let videoSeamOut: Int64 = 1_801_800
+        let shift = HLSSegmentProducer.seamDerivedAudioShift(
+            audioBoundarySrcDts: audioBoundary, seamOutAudioTb: videoSeamOut,
+            videoBoundarySrcAudioTb: videoBoundary, timeBase: tb)
+        XCTAssertEqual(audioOutput(srcDts: audioBoundary, shift: shift), videoSeamOut + 1080)
+    }
+
+    // An amux creative's audio is a whole clock away from its video, so it still lands on the seam.
+    func testAmuxStillSnapsWithTheVideoBoundaryKnown() {
+        let tb = AVRational(num: 1, den: 90000)
+        let shift = HLSSegmentProducer.seamDerivedAudioShift(
+            audioBoundarySrcDts: ptsModulus, seamOutAudioTb: 15_675_000,
+            videoBoundarySrcAudioTb: 0, timeBase: tb)
+        XCTAssertEqual(audioOutput(srcDts: ptsModulus, shift: shift), 15_675_000)
     }
 }

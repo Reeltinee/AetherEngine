@@ -214,6 +214,7 @@ So the engine keeps absolute timestamps:
 
 - The muxer sets `movflags +frag_discont` with `avoid_negative_ts=disabled`, so `tfdt` carries the producer's absolute output timestamps.
 - The restart audio gate inherits the session shift (the video shift, rescaled) instead of snapping audio onto the video seam.
+- A live seam (a timestamp jump on the source) does the same when both streams jumped on one clock: if the audio's first post-seam packet sits within 1 s of the video's on the source clock, the audio takes the video's new shift and keeps the source's own spacing. Only an audio boundary a whole clock away (an amux ad creative) is snapped onto the video seam. The snap used to apply at every seam and moved the sound by however far the two boundaries were apart.
 - Leading audio at the head of the stream that would map below 0 is dropped, since the muxer no longer absorbs negative timestamps.
 
 The result: a restarted segment is byte-identical to the same segment from an uninterrupted run, except for the per-muxer `mfhd` sequence number. `RestartTimelineContinuityTests` pins this on a committed A/V fixture.

@@ -351,12 +351,31 @@ final class HLSSegmentProducer: @unchecked Sendable {
 
     /// Derive audio shift so boundary packet lands exactly on the video seam regardless of source base.
     /// Fixes amux ad creatives (Pluto: video clock starts at 0, audio near 2^33); copying video shift directly hangs audio.
+    ///
+    /// When the video's own boundary is known (`videoBoundarySrcAudioTb`, in the audio time base) and the
+    /// two boundaries sit within `seamSpacingKeptSeconds` of each other on the source clock, both streams
+    /// jumped together and the source's own spacing is kept: the audio takes the video's shift, as the
+    /// head of stream does. Snapping the audio onto the video seam dropped that spacing and moved the
+    /// sound at every seam by however far the two boundaries were apart (12 to 23 ms measured, more on
+    /// AAC once the stream-copy overlap repair stacked on it).
     static func seamDerivedAudioShift(
         audioBoundarySrcDts: Int64,
-        seamOutAudioTb: Int64
+        seamOutAudioTb: Int64,
+        videoBoundarySrcAudioTb: Int64? = nil,
+        timeBase: AVRational? = nil
     ) -> Int64 {
-        SourceTimestampBounds.difference(audioBoundarySrcDts, seamOutAudioTb)
+        let snapped = SourceTimestampBounds.difference(audioBoundarySrcDts, seamOutAudioTb)
+        guard let videoBoundary = videoBoundarySrcAudioTb, videoBoundary != Int64.min,
+              let tb = timeBase, tb.num > 0, tb.den > 0 else { return snapped }
+        let spacing = SourceTimestampBounds.difference(audioBoundarySrcDts, videoBoundary)
+        let spacingSeconds = Double(spacing) * Double(tb.num) / Double(tb.den)
+        guard abs(spacingSeconds) <= seamSpacingKeptSeconds else { return snapped }
+        return SourceTimestampBounds.difference(videoBoundary, seamOutAudioTb)
     }
+
+    /// The farthest apart (seconds, on the source clock) a seam's audio and video boundaries can be
+    /// and still count as one clock that jumped. An amux creative's audio sits a whole clock away.
+    static let seamSpacingKeptSeconds = 1.0
 
     /// The shift a stream-copy audio rebase applies once a candidate (seam- or video-derived) is known.
     /// The candidate stands unless it would put the boundary packet more than 0.5 s before the last
@@ -446,9 +465,10 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// drift; absolute re-anchoring zeroes that. `pendingAudioInheritSeamOut` waits for audio's boundary
     /// packet (video usually crosses first). `lastIndependentAudioRebase` handles audio-first interleave.
     /// All pairing state expires after `rebasePairingWindowSeconds`.
-    private var pendingAudioInheritSeamOut: (seamOutAudioTb: Int64, at: Date)? = nil
+    private var pendingAudioInheritSeamOut: (seamOutAudioTb: Int64, videoBoundarySrcAudioTb: Int64, at: Date)? = nil
     private var lastIndependentAudioRebase: (boundarySrcDts: Int64, at: Date)? = nil
-    private var pendingAudioShiftOverride: (seamOutAudioTb: Int64, boundarySrcDts: Int64, at: Date)? = nil
+    private var pendingAudioShiftOverride: (seamOutAudioTb: Int64, boundarySrcDts: Int64,
+                                            videoBoundarySrcAudioTb: Int64, at: Date)? = nil
     private static let rebasePairingWindowSeconds: TimeInterval = 5.0
 
     /// Deduplicates AV_PKT_DATA_NEW_EXTRADATA detection (some demuxers re-emit identical side data periodically).
@@ -4350,13 +4370,19 @@ final class HLSSegmentProducer: @unchecked Sendable {
                                 sourceVideoTimeBase,
                                 audio.sourceTimeBase
                             )
+                            let videoBoundarySrcAudioTb = av_rescale_q(
+                                packet.pointee.dts,
+                                sourceVideoTimeBase,
+                                audio.sourceTimeBase
+                            )
                             if let prior = lastIndependentAudioRebase,
                                Date().timeIntervalSince(prior.at) < Self.rebasePairingWindowSeconds {
                                 // Audio crossed first; re-derive shift from recorded boundary srcDts at next audio packet.
-                                pendingAudioShiftOverride = (seamOutAudioTb, prior.boundarySrcDts, Date())
+                                pendingAudioShiftOverride = (seamOutAudioTb, prior.boundarySrcDts,
+                                                             videoBoundarySrcAudioTb, Date())
                                 lastIndependentAudioRebase = nil
                             } else {
-                                pendingAudioInheritSeamOut = (seamOutAudioTb, Date())
+                                pendingAudioInheritSeamOut = (seamOutAudioTb, videoBoundarySrcAudioTb, Date())
                             }
                         }
                         // Deferred handoff: shift is at producer edge; AVPlayer renders buffer+holdback later.
@@ -4404,7 +4430,9 @@ final class HLSSegmentProducer: @unchecked Sendable {
                             // Snap audio onto video timeline via seam-derived shift to absorb differing source bases (amux ads).
                             let candidate = Self.seamDerivedAudioShift(
                                 audioBoundarySrcDts: packet.pointee.dts,
-                                seamOutAudioTb: p.seamOutAudioTb
+                                seamOutAudioTb: p.seamOutAudioTb,
+                                videoBoundarySrcAudioTb: p.videoBoundarySrcAudioTb,
+                                timeBase: tb
                             )
                             if let bridge = audio.bridge {
                                 // Bridge: free-running encoder restamps continuously; jump its timeline by the residual gap.
@@ -4462,7 +4490,9 @@ final class HLSSegmentProducer: @unchecked Sendable {
                         pendingAudioShiftOverride = nil
                         let derivedShift = Self.seamDerivedAudioShift(
                             audioBoundarySrcDts: override_.boundarySrcDts,
-                            seamOutAudioTb: override_.seamOutAudioTb
+                            seamOutAudioTb: override_.seamOutAudioTb,
+                            videoBoundarySrcAudioTb: override_.videoBoundarySrcAudioTb,
+                            timeBase: tb
                         )
                         if Date().timeIntervalSince(override_.at) < Self.rebasePairingWindowSeconds {
                             if let bridge = audio.bridge {
