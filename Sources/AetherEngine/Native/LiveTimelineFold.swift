@@ -74,6 +74,22 @@ struct LiveTimelineFold: Sendable {
             + (number == loggedSeamCap ? " [further seams unlogged]" : "")
     }
 
+    /// libavformat classifies an MPEG-TS whose first timestamp sits within 60 s before the 33-bit wrap
+    /// as `AV_PTS_WRAP_SUB_OFFSET` and hands every pre-wrap packet out 2^33 ticks low: an ordinary live
+    /// join that starts tens of seconds below zero. The software host's join, clock and live edge assume
+    /// a timeline above zero and stalled there with the clock never moving. Lifting such a packet back
+    /// by the wrap puts the join on the source's own clock, and the wrap itself then reaches the fold
+    /// as an ordinary backward seam. Only timestamps a second or more below zero are lifted: a stream
+    /// that really starts at zero can carry a decode time a frame or two below it, and the last second
+    /// before a wrap seams just as well unlifted. Returns the (pts, dts) pair to use.
+    static func liftedFromWrapOffset(pts: Int64, dts: Int64, wrapTicks: Int64, timeBaseSeconds: Double)
+        -> (pts: Int64, dts: Int64) {
+        guard wrapTicks > 0, timeBaseSeconds > 0, pts != Int64.min, pts < 0, pts > -wrapTicks,
+              Double(pts) * timeBaseSeconds <= -1 else { return (pts, dts) }
+        let liftedDts = dts == Int64.min || dts <= -wrapTicks ? dts : dts + wrapTicks
+        return (pts + wrapTicks, liftedDts)
+    }
+
     func offsetSeconds(for stream: Stream) -> Double {
         stream == .video ? video.offset : audio.offset
     }
