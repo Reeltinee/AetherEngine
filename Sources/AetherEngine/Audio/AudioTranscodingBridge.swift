@@ -37,8 +37,10 @@ protocol AudioTranscodingBridge: AnyObject, Sendable {
     func flush() -> [UnsafeMutablePointer<AVPacket>]
     /// A producer restart boundary: drop buffered audio and rebase timestamps off the next packet.
     func startSegment()
-    /// Live splice gap correction, in seconds.
-    func noteTimelineJump(deltaSeconds: Double)
+    /// Live splice gap correction, in seconds. Returns the seconds the bridge applied (0 for none),
+    /// so the producer's audio shift records only what moved.
+    @discardableResult
+    func noteTimelineJump(deltaSeconds: Double) -> Double
     /// Live: follow a codec change on the same stream by replacing the decoder.
     func setFollowsCodecChanges(_ on: Bool)
     /// AE#1208: fill gaps in the source with silence (VOD). The producer reads what was filled
