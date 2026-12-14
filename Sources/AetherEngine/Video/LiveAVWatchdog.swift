@@ -85,6 +85,11 @@ struct LiveAVWatchdog: Sendable, Equatable {
         starvationAccepted = true
     }
 
+    /// Sound the producer cannot follow turned up: starvation is a verdict again.
+    mutating func withdrawStarvationAcceptance() {
+        starvationAccepted = false
+    }
+
     /// A seam: both streams start over on the rebased timeline. Whether sound had flowed is kept, so
     /// sound that never comes back after the seam still counts as starved.
     mutating func reset() {

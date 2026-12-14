@@ -325,6 +325,9 @@ final class AudioBridge: @unchecked Sendable {
 
     /// Since the last rebase or fill: the consumed audio against the packets' times.
     private var consumedSource: SourcePosition?
+    /// Where silence from `keepUpWithSilence` ends, source time base. Late sound inside it is dropped:
+    /// the counter already put silence there, and encoding it after would leave it that much late.
+    private var keptSilenceEndPts: Int64?
     /// Since the last packet that decoded: tells a jump between two packets from timestamps that drift
     /// slowly against the sample count, which must not turn into a quarter second of silence every
     /// twenty minutes.
@@ -936,6 +939,7 @@ final class AudioBridge: @unchecked Sendable {
         }
         rebaseFromNextSourcePTS = true
         pendingDropSamples = 0
+        keptSilenceEndPts = nil
         consumedSource = nil
         lastPacketSource = nil
         silentPacketsSinceDecode = 0
@@ -1070,6 +1074,7 @@ final class AudioBridge: @unchecked Sendable {
             consumed.advance(samples: Int32((seconds * Double(consumed.rate)).rounded()), rate: consumed.rate,
                              timeBase: srcTimeBase)
             consumedSource = consumed
+            keptSilenceEndPts = consumed.expected(in: srcTimeBase)
         }
         return results
     }
@@ -1420,6 +1425,13 @@ final class AudioBridge: @unchecked Sendable {
         // packet.pts is the source position of the encoded packet (preskip + content), so it keeps FLAC aligned
         // with source-PTS=packet.pts like the video segments regardless of auto-trim.
         let packetPts = packet.pointee.pts
+        if let end = keptSilenceEndPts, packetPts != Self.avNoPTS {
+            let duration = max(packet.pointee.duration, 0)
+            if packetPts &+ duration <= end {
+                return results
+            }
+            keptSilenceEndPts = nil
+        }
 
         guard let sf = borrowScratchSrcFrame() else { return results }
         defer { av_frame_unref(sf) }

@@ -90,4 +90,20 @@ struct LiveAVWatchdogTests {
             return
         }
     }
+
+    @Test("sound the producer cannot follow withdraws an accepted starvation")
+    func withdrawnAcceptance() {
+        var dog = LiveAVWatchdog()
+        guard case .starved? = run(&dog, seconds: 20, sound: { $0 < 5 }) else {
+            Issue.record("no starved verdict")
+            return
+        }
+        dog.acceptStarvation()
+        #expect(run(&dog, from: 20, seconds: 5, sound: { _ in false }) == nil)
+        dog.withdrawStarvationAcceptance()
+        guard case .starved? = run(&dog, from: 25, seconds: 2, sound: { _ in false }) else {
+            Issue.record("still no verdict after the acceptance was withdrawn")
+            return
+        }
+    }
 }
