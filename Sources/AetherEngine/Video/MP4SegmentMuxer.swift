@@ -1169,7 +1169,12 @@ final class MP4SegmentMuxer {
     /// `.deferredAwaitingAudioSampleEntry` when moov cannot be written yet (AE#222).
     /// +delay_moov first-cut wrinkle: second av_write_frame(nil) (gated by moovFlushed) handles
     /// FFmpeg splitting ftyp+moov and moof+mdat across calls; safe no-op if both arrived in one call.
-    func cutFragmentForNextSegment(_ nextIdx: Int) -> CutOutcome {
+    ///
+    /// `nextOnOwnTimestamps`: the next segment's fragments carry their packets' own times. movenc otherwise
+    /// places a fragment's first sample of each track where the previous fragment's durations end (see the
+    /// re-arm below), which closes any hole at the cut: a live segment after a seam whose sound returns after
+    /// its picture played that sound early by the whole hole.
+    func cutFragmentForNextSegment(_ nextIdx: Int, nextOnOwnTimestamps: Bool = false) -> CutOutcome {
         guard let ctx = formatContext, headerWritten, fd >= 0 else { return .failed }
 
         // AE#222: the same precondition flushPendingFragment enforces. A first cut that would write moov for a
@@ -1235,6 +1240,9 @@ final class MP4SegmentMuxer {
             return .completed(path: completedPath, bytesWritten: completedBytes)
         }
 
+        if nextOnOwnTimestamps {
+            _ = av_opt_set(ctx.pointee.priv_data, "movflags", "+frag_discont", 0)
+        }
         return .completed(path: completedPath, bytesWritten: completedBytes)
     }
 
