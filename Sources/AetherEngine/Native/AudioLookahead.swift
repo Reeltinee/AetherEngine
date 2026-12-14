@@ -56,10 +56,10 @@ enum AudioLookaheadPolicy {
     /// whole segment at a time would otherwise resume the moment a late segment lands, with nothing
     /// to cover the next one). nil waits for the audio lead alone.
     ///
-    /// `newestSourcePts` is the newest media the source delivered on any track. When it runs
-    /// `soundGoneSeconds` past the last sound fed, the source's sound stopped while its picture plays
-    /// on: the clock runs on the picture, and only the picture's own buffer (`bufferedAheadSeconds`)
-    /// can hold it. Waiting for sound there froze the picture until the sound came back, if ever.
+    /// `newestPicturePts` is the newest picture the source delivered. When it runs `soundGoneSeconds`
+    /// past the last sound fed, the source's sound stopped while its picture plays on: the clock runs on
+    /// the picture, and only the picture's own buffer can hold it. Waiting for sound there froze the
+    /// picture until the sound came back, if ever.
     static func clockAction(
         rebuffering: Bool,
         lastFedAudioPTS: Double,
@@ -68,15 +68,17 @@ enum AudioLookaheadPolicy {
         sourceEnded: Bool,
         bufferedAheadSeconds: Double = .infinity,
         resumeCushionSeconds: Double? = nil,
-        newestSourcePts: Double = .nan
+        newestPicturePts: Double = .nan
     ) -> ClockAction {
         let lead = lastFedAudioPTS.isFinite ? lastFedAudioPTS - clockSeconds : 0
-        if atRingEnd, soundGone(lastFedAudioPTS: lastFedAudioPTS, newestSourcePts: newestSourcePts) {
+        if atRingEnd, clockSeconds.isFinite,
+           soundGone(lastFedAudioPTS: lastFedAudioPTS, newestPicturePts: newestPicturePts) {
+            let pictureAhead = newestPicturePts - clockSeconds
             if rebuffering {
                 if sourceEnded { return .resume }
-                return bufferedAheadSeconds >= max(rebufferResumeLeadSeconds, resumeCushionSeconds ?? 0) ? .resume : .none
+                return pictureAhead >= max(rebufferResumeLeadSeconds, resumeCushionSeconds ?? 0) ? .resume : .none
             }
-            return (!sourceEnded && bufferedAheadSeconds < underrunPauseLeadSeconds) ? .pauseForRebuffer : .none
+            return (!sourceEnded && pictureAhead < underrunPauseLeadSeconds) ? .pauseForRebuffer : .none
         }
         if rebuffering {
             // sourceEnded: nothing more will arrive; resume and drain what is queued.
@@ -94,8 +96,8 @@ enum AudioLookaheadPolicy {
     /// rather than late: past any interleave between the tracks (well under a second on broadcast TS).
     static let soundGoneSeconds = 3.0
 
-    static func soundGone(lastFedAudioPTS: Double, newestSourcePts: Double) -> Bool {
-        lastFedAudioPTS.isFinite && newestSourcePts.isFinite && newestSourcePts - lastFedAudioPTS >= soundGoneSeconds
+    static func soundGone(lastFedAudioPTS: Double, newestPicturePts: Double) -> Bool {
+        lastFedAudioPTS.isFinite && newestPicturePts.isFinite && newestPicturePts - lastFedAudioPTS >= soundGoneSeconds
     }
 
     /// AE#1168: how far a hold is from the resume `clockAction` grants. The resume needs the audio lead
