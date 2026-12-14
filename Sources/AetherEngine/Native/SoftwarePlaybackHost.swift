@@ -507,25 +507,19 @@ final class SoftwarePlaybackHost {
 
     private var videoTimeBaseSeconds: Double = 0
     private var audioTimeBaseSeconds: Double = 0
-    /// 2^pts_wrap_bits for a live stream whose timestamps wrap (33 bits on MPEG-TS), 0 otherwise.
-    /// See `LiveTimelineFold.liftedFromWrapOffset`.
-    private var videoWrapTicks: Int64 = 0
-    private var audioWrapTicks: Int64 = 0
-
-    private static func wrapTicks(_ stream: UnsafeMutablePointer<AVStream>, live: Bool) -> Int64 {
+    /// 2^pts_wrap_bits of a live stream whose timestamps wrap (33 bits on MPEG-TS), 0 otherwise or
+    /// without the stream. See `LiveTimelineFold.liftedFromWrapOffset`.
+    nonisolated static func wrapTicks(_ demuxer: Demuxer, streamIndex: Int32, live: Bool) -> Int64 {
+        guard live, streamIndex >= 0, let stream = demuxer.stream(at: streamIndex) else { return 0 }
         let bits = stream.pointee.pts_wrap_bits
-        return live && bits > 0 && bits < 63 ? Int64(1) << Int64(bits) : 0
+        return bits > 0 && bits < 63 ? Int64(1) << Int64(bits) : 0
     }
 
     /// Undoes libavformat's below-zero wrap offset on one live packet, before the fold reads it.
-    private func liftWrapOffset(_ packet: UnsafeMutablePointer<AVPacket>,
-                                alternateAudioTb: Double?) {
-        let isVideo = packet.pointee.stream_index == videoStreamIndex
-        guard isVideo || packet.pointee.stream_index == audioStreamIndex || alternateAudioTb != nil else { return }
-        let wrap = isVideo ? videoWrapTicks : audioWrapTicks
-        let tb = isVideo ? videoTimeBaseSeconds : (alternateAudioTb ?? audioTimeBaseSeconds)
+    nonisolated static func liftWrapOffset(_ packet: UnsafeMutablePointer<AVPacket>, wrapTicks: Int64,
+                                           timeBaseSeconds: Double) {
         let lifted = LiveTimelineFold.liftedFromWrapOffset(pts: packet.pointee.pts, dts: packet.pointee.dts,
-                                                           wrapTicks: wrap, timeBaseSeconds: tb)
+                                                           wrapTicks: wrapTicks, timeBaseSeconds: timeBaseSeconds)
         packet.pointee.pts = lifted.pts
         packet.pointee.dts = lifted.dts
     }
@@ -1576,7 +1570,6 @@ final class SoftwarePlaybackHost {
         self.videoStreamIndex = dem.videoStreamIndex
         let vtb = vStream.pointee.time_base
         self.videoTimeBaseSeconds = vtb.den > 0 ? Double(vtb.num) / Double(vtb.den) : 0
-        self.videoWrapTicks = Self.wrapTicks(vStream, live: isLive)
         if let codecpar = vStream.pointee.codecpar {
             videoYieldsStills = FrameDecodeContext.yieldsStill(
                 dolbyVisionNoBaseLayer: FrameDecodeContext.isDVNoBaseLayer(codecpar: codecpar))
@@ -1891,7 +1884,6 @@ final class SoftwarePlaybackHost {
                 self.audioStreamIndex = resolvedAudioIdx
                 let atb = aStream.pointee.time_base
                 self.audioTimeBaseSeconds = atb.den > 0 ? Double(atb.num) / Double(atb.den) : 0
-                self.audioWrapTicks = Self.wrapTicks(aStream, live: isLive)
             } catch is CancellationError {
                 // stop() landed while the audio route was being chosen; the demuxer is closing.
                 return
@@ -3772,6 +3764,8 @@ final class SoftwarePlaybackHost {
     ) {
         var timelineFold = LiveTimelineFold()
         var loggedSeamCount = 0
+        let videoWrapTicks = Self.wrapTicks(demuxer, streamIndex: videoStreamIndex, live: true)
+        let audioWrapTicks = Self.wrapTicks(demuxer, streamIndex: audioStreamIndex, live: true)
         var lastSeenExtradata: Data? = nil
         let replayReader = LiveReplayPacketReader(videoIndex: videoStreamIndex, audioIndex: audioStreamIndex,
             videoTimeBase: videoTimeBaseSeconds, audioTimeBase: audioTimeBaseSeconds)
@@ -3863,7 +3857,12 @@ final class SoftwarePlaybackHost {
             // audio tracks share the programme clock, so they take the fold of the track it watches.
             let foldStream: LiveTimelineFold.Stream =
                 streamIdx == audioStreamIndex || alternateAudioTb != nil ? .audio : .video
-            liftWrapOffset(packet, alternateAudioTb: alternateAudioTb)
+            if streamIdx == videoStreamIndex {
+                Self.liftWrapOffset(packet, wrapTicks: videoWrapTicks, timeBaseSeconds: videoTimeBaseSeconds)
+            } else if streamIdx == audioStreamIndex || alternateAudioTb != nil {
+                Self.liftWrapOffset(packet, wrapTicks: audioWrapTicks,
+                                    timeBaseSeconds: alternateAudioTb ?? audioTimeBaseSeconds)
+            }
             if streamIdx == videoStreamIndex || streamIdx == audioStreamIndex,
                packet.pointee.pts != Int64.min {
                 let tbSec = foldStream == .video ? videoTimeBaseSeconds : audioTimeBaseSeconds
@@ -4532,6 +4531,8 @@ final class SoftwarePlaybackHost {
         // jump there is a container seek artifact the native path also leaves alone.
         var timelineFold = LiveTimelineFold()
         var loggedSeamCount = 0
+        let videoWrapTicks = Self.wrapTicks(demuxer, streamIndex: videoStreamIndex, live: isLive)
+        let audioWrapTicks = Self.wrapTicks(demuxer, streamIndex: audioStreamIndex, live: isLive)
         let replayReader = isLive && directLiveSource == nil ? LiveReplayPacketReader(videoIndex: videoStreamIndex,
             audioIndex: audioStreamIndex, videoTimeBase: videoTimeBaseSeconds,
             audioTimeBase: audioTimeBaseSeconds) : nil
@@ -5167,7 +5168,9 @@ final class SoftwarePlaybackHost {
             // Discontinuity runs before any timestamp read. Each stream folds its own seams (AE#1053).
             let foldStream: LiveTimelineFold.Stream = streamIdx == audioStreamIndex ? .audio : .video
             if foldTimeline, streamIdx == videoStreamIndex || streamIdx == audioStreamIndex {
-                liftWrapOffset(packet, alternateAudioTb: nil)
+                let isVideo = streamIdx == videoStreamIndex
+                Self.liftWrapOffset(packet, wrapTicks: isVideo ? videoWrapTicks : audioWrapTicks,
+                                    timeBaseSeconds: isVideo ? videoTimeBaseSeconds : audioTimeBaseSeconds)
             }
             if foldTimeline, streamIdx == videoStreamIndex || streamIdx == audioStreamIndex,
                packet.pointee.pts != Int64.min {
