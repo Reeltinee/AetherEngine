@@ -272,6 +272,12 @@ final class AudioBridge: @unchecked Sendable {
     /// increasing PTS in 1/sample_rate units.
     private var nextEncoderPTS: Int64 = 0
 
+    /// Decoded samples still to drop before the encoder, from a negative `noteTimelineJump`.
+    private var pendingDropSamples: Int64 = 0
+    /// The most sound one backward jump drops. A larger residual is a timeline error, not an overlap,
+    /// and muting that long would be worse than the offset.
+    static let maxTimelineDropSeconds = 3.0
+
     /// Consumed on the next decoded frame: rebases nextEncoderPTS off that frame's packet source-TB pts so the
     /// audio PTS tracks the source. Without it the counter drifts vs video across fragments because the FIFO
     /// retains a partial frame at each segment boundary. Armed at INIT (not just by startSegment): the packets
@@ -751,6 +757,8 @@ final class AudioBridge: @unchecked Sendable {
         /// produced nothing.
         var framesDroppedBeforeFIFO = 0
         var samplesEnqueued: Int64 = 0
+        /// Samples dropped before the encoder so the sound keeps up after a backward live jump.
+        var samplesDroppedForTimeline: Int64 = 0
         /// Source packets fed since the FIFO last accepted a sample, reset by every accepted write.
         /// The decoder arm of `silenceIsStructural` is counted on this rather than on `packetsFed`,
         /// so a decoder that answers for a while and then stops is the same shape as one that never
@@ -773,6 +781,7 @@ final class AudioBridge: @unchecked Sendable {
             var parts = ["fed=\(packetsFed)", "decoded=\(framesDecoded)",
                          "enqueued=\(samplesEnqueued)", "emitted=\(packetsEmitted)"]
             if packetsRejected > 0 { parts.append("rejected=\(packetsRejected)") }
+            if samplesDroppedForTimeline > 0 { parts.append("timelineDropped=\(samplesDroppedForTimeline)") }
             if framesDroppedBeforeFIFO > 0 {
                 parts.append("droppedBeforeFIFO=\(framesDroppedBeforeFIFO)")
             }
@@ -923,6 +932,7 @@ final class AudioBridge: @unchecked Sendable {
             av_frame_unref(ef)
         }
         rebaseFromNextSourcePTS = true
+        pendingDropSamples = 0
         consumedSource = nil
         lastPacketSource = nil
         silentPacketsSinceDecode = 0
@@ -1161,13 +1171,27 @@ final class AudioBridge: @unchecked Sendable {
 
     /// Live program-boundary correction. The free-running nextEncoderPTS counter collapses any audio splice gap
     /// sample-continuously while video keeps the rebase-preserved gap. Producer calls this with the residual
-    /// (audio gap minus video gap, seconds): positive deltas advance the PTS (AVPlayer renders silence), negative
-    /// (splice overlap) are clamped, the counter never rewinds. Called on the pump thread (same as feed). FIFO
+    /// (audio gap minus video gap, seconds): positive deltas advance the PTS (AVPlayer renders silence).
+    /// The counter never rewinds, so a negative delta (the sound would land after the picture: a splice
+    /// overlap, or a stream that rewound further than the picture) drops that much decoded sound before
+    /// the encoder instead, up to `maxTimelineDropSeconds`. Called on the pump thread (same as feed). FIFO
     /// leftover (< one frame) is stamped post-jump; that error is one-shot, bounded by one frame (~32 ms).
     func noteTimelineJump(deltaSeconds: Double) {
         opLock.lock()
         defer { opLock.unlock() }
-        guard deltaSeconds > 0, encoderTimeBase.den > 0 else { return }
+        guard encoderTimeBase.den > 0, deltaSeconds != 0, deltaSeconds.isFinite else { return }
+        if deltaSeconds < 0 {
+            let seconds = min(-deltaSeconds, Self.maxTimelineDropSeconds)
+            let samples = Int64((seconds * Double(encoderTimeBase.den) / Double(max(encoderTimeBase.num, 1))).rounded())
+            pendingDropSamples += samples
+            EngineLog.emit(
+                "[AudioBridge] live timeline jump: \(String(format: "%.3f", deltaSeconds))s; dropping "
+                + "\(samples) samples of sound so it keeps up with the picture"
+                + (seconds < -deltaSeconds ? " (capped at \(Self.maxTimelineDropSeconds) s)" : ""),
+                category: .session
+            )
+            return
+        }
         let samples = Int64((deltaSeconds * Double(encoderTimeBase.den)).rounded())
         nextEncoderPTS += samples
         EngineLog.emit(
@@ -1783,6 +1807,13 @@ final class AudioBridge: @unchecked Sendable {
         let frameSize = enc.pointee.frame_size > 0 ? enc.pointee.frame_size : Self.assumedEncoderFrameSize
         let nChannels = enc.pointee.ch_layout.nb_channels
 
+        if pendingDropSamples > 0 {
+            let drop = Int32(min(Int64(av_audio_fifo_size(fifo)), pendingDropSamples))
+            if drop > 0, av_audio_fifo_drain(fifo, drop) >= 0 {
+                pendingDropSamples -= Int64(drop)
+                stats.samplesDroppedForTimeline += Int64(drop)
+            }
+        }
         while true {
             let available = av_audio_fifo_size(fifo)
             let chunkSize: Int32
