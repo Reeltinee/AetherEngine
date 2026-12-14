@@ -28,6 +28,13 @@ private final class MockLiveProvider: HLSSegmentProvider, @unchecked Sendable {
 
 final class LiveDiscontinuityTests: XCTestCase {
 
+    /// A step back the monotonic gate does not repair is rebased: nothing between the two reaches the muxer
+    /// backward (a 1 s step back once did, at a 1.5 s threshold).
+    func testEveryBackwardStepIsRepairedOrRebased() {
+        XCTAssertLessThanOrEqual(HLSSegmentProducer.discontinuityBackwardThresholdSeconds,
+                                 HLSSegmentProducer.monotonicGlitchCeilingSeconds)
+    }
+
     func testDiscontinuityTagPrecedesOnlyTheBoundarySegment() {
         let provider = MockLiveProvider(count: 5, discontinuousIndex: 2)
         let playlist = HLSLocalServer.buildMediaPlaylistText(provider: provider)

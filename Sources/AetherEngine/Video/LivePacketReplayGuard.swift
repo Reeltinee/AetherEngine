@@ -93,7 +93,9 @@ struct LivePacketReplayGuard {
 
     private static let historySeconds = 45.0
     private static let maximumEntries = 10_000
-    private static let backwardTriggerSeconds = HLSSegmentProducer.discontinuityBackwardThresholdSeconds
+    // A replay scan starts on a step back this far, the producer's rebase threshold before it moved down to
+    // the glitch ceiling; shorter steps back are rebased as seams, not scanned for repeated packets.
+    private static let backwardTriggerSeconds = 1.5
     // A reconnect can truncate a PES packet. Do not mistake one damaged packet for a new
     // programme, but never scan an unbounded run of different pictures on timestamp alone.
     private static let maximumUnmatchedSeconds = 0.5
