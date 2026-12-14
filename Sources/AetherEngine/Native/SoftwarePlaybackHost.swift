@@ -508,18 +508,23 @@ final class SoftwarePlaybackHost {
     private var videoTimeBaseSeconds: Double = 0
     private var audioTimeBaseSeconds: Double = 0
     /// 2^pts_wrap_bits of a live stream whose timestamps wrap (33 bits on MPEG-TS), 0 otherwise or
-    /// without the stream. See `LiveTimelineFold.liftedFromWrapOffset`.
+    /// without the stream. See `LiveTimelineFold.WrapOffsetLift`.
     nonisolated static func wrapTicks(_ demuxer: Demuxer, streamIndex: Int32, live: Bool) -> Int64 {
         guard live, streamIndex >= 0, let stream = demuxer.stream(at: streamIndex) else { return 0 }
         let bits = stream.pointee.pts_wrap_bits
         return bits > 0 && bits < 63 ? Int64(1) << Int64(bits) : 0
     }
 
-    /// Undoes libavformat's below-zero wrap offset on one live packet, before the fold reads it.
-    nonisolated static func liftWrapOffset(_ packet: UnsafeMutablePointer<AVPacket>, wrapTicks: Int64,
-                                           timeBaseSeconds: Double) {
-        let lifted = LiveTimelineFold.liftedFromWrapOffset(pts: packet.pointee.pts, dts: packet.pointee.dts,
-                                                           wrapTicks: wrapTicks, timeBaseSeconds: timeBaseSeconds)
+    /// Undoes libavformat's below-zero wrap offset on one live packet, before the fold reads it. Each
+    /// stream keeps its own lift in `lifts`, made on its first packet.
+    nonisolated static func liftWrapOffset(_ packet: UnsafeMutablePointer<AVPacket>,
+                                           lifts: inout [Int32: LiveTimelineFold.WrapOffsetLift],
+                                           demuxer: Demuxer, live: Bool, timeBaseSeconds: Double) {
+        let index = packet.pointee.stream_index
+        var lift = lifts[index] ?? LiveTimelineFold.WrapOffsetLift(
+            wrapTicks: wrapTicks(demuxer, streamIndex: index, live: live), timeBaseSeconds: timeBaseSeconds)
+        let lifted = lift.lift(pts: packet.pointee.pts, dts: packet.pointee.dts)
+        lifts[index] = lift
         packet.pointee.pts = lifted.pts
         packet.pointee.dts = lifted.dts
     }
@@ -3764,8 +3769,7 @@ final class SoftwarePlaybackHost {
     ) {
         var timelineFold = LiveTimelineFold()
         var loggedSeamCount = 0
-        let videoWrapTicks = Self.wrapTicks(demuxer, streamIndex: videoStreamIndex, live: true)
-        let audioWrapTicks = Self.wrapTicks(demuxer, streamIndex: audioStreamIndex, live: true)
+        var wrapLifts: [Int32: LiveTimelineFold.WrapOffsetLift] = [:]
         var lastSeenExtradata: Data? = nil
         let replayReader = LiveReplayPacketReader(videoIndex: videoStreamIndex, audioIndex: audioStreamIndex,
             videoTimeBase: videoTimeBaseSeconds, audioTimeBase: audioTimeBaseSeconds)
@@ -3858,9 +3862,10 @@ final class SoftwarePlaybackHost {
             let foldStream: LiveTimelineFold.Stream =
                 streamIdx == audioStreamIndex || alternateAudioTb != nil ? .audio : .video
             if streamIdx == videoStreamIndex {
-                Self.liftWrapOffset(packet, wrapTicks: videoWrapTicks, timeBaseSeconds: videoTimeBaseSeconds)
+                Self.liftWrapOffset(packet, lifts: &wrapLifts, demuxer: demuxer, live: true,
+                                    timeBaseSeconds: videoTimeBaseSeconds)
             } else if streamIdx == audioStreamIndex || alternateAudioTb != nil {
-                Self.liftWrapOffset(packet, wrapTicks: audioWrapTicks,
+                Self.liftWrapOffset(packet, lifts: &wrapLifts, demuxer: demuxer, live: true,
                                     timeBaseSeconds: alternateAudioTb ?? audioTimeBaseSeconds)
             }
             if streamIdx == videoStreamIndex || streamIdx == audioStreamIndex,
@@ -4531,8 +4536,7 @@ final class SoftwarePlaybackHost {
         // jump there is a container seek artifact the native path also leaves alone.
         var timelineFold = LiveTimelineFold()
         var loggedSeamCount = 0
-        let videoWrapTicks = Self.wrapTicks(demuxer, streamIndex: videoStreamIndex, live: isLive)
-        let audioWrapTicks = Self.wrapTicks(demuxer, streamIndex: audioStreamIndex, live: isLive)
+        var wrapLifts: [Int32: LiveTimelineFold.WrapOffsetLift] = [:]
         let replayReader = isLive && directLiveSource == nil ? LiveReplayPacketReader(videoIndex: videoStreamIndex,
             audioIndex: audioStreamIndex, videoTimeBase: videoTimeBaseSeconds,
             audioTimeBase: audioTimeBaseSeconds) : nil
@@ -5169,7 +5173,7 @@ final class SoftwarePlaybackHost {
             let foldStream: LiveTimelineFold.Stream = streamIdx == audioStreamIndex ? .audio : .video
             if foldTimeline, streamIdx == videoStreamIndex || streamIdx == audioStreamIndex {
                 let isVideo = streamIdx == videoStreamIndex
-                Self.liftWrapOffset(packet, wrapTicks: isVideo ? videoWrapTicks : audioWrapTicks,
+                Self.liftWrapOffset(packet, lifts: &wrapLifts, demuxer: demuxer, live: isLive,
                                     timeBaseSeconds: isVideo ? videoTimeBaseSeconds : audioTimeBaseSeconds)
             }
             if foldTimeline, streamIdx == videoStreamIndex || streamIdx == audioStreamIndex,
