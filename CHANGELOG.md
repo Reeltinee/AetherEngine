@@ -19,6 +19,13 @@ the public-API contract.
 
 ### Fixed
 
+- **A live channel whose sound goes quiet keeps playing its picture.** AVPlayer waits on every track, so
+  when a source stopped sending sound the picture froze where the sound ran out. The A/V watchdog then
+  reopened the source, whose probe spent its whole analysis window looking for the missing sound before
+  handing the session back to the app to retune. Once the written sound falls 2 s behind the picture, the
+  producer now writes silence in the track's own codec (or through the bridge) up to 1 s behind it, and
+  sound that comes back carries on from there. The watchdog still reopens when another audio stream turns
+  up that the producer refused to follow.
 - **Live sound stays with the picture across a lost segment.** A live source that loses a stretch of
   sound without its timestamps jumping far enough to rebase (an origin answering 404 for one segment, the
   second of silence before the producer follows audio to a new PID) left a hole in the served audio. On

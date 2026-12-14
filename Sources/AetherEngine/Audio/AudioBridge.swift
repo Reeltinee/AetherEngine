@@ -1054,6 +1054,26 @@ final class AudioBridge: @unchecked Sendable {
         )
     }
 
+    /// Live: the source's sound went quiet while the picture runs on (`HLSSegmentProducer`'s silence
+    /// keeper). Encodes `seconds` of silence, so AVPlayer, which waits on every track, keeps playing, and
+    /// moves the consumed source on by as much, so sound that comes back is measured from where the
+    /// silence ended rather than filled again.
+    func keepUpWithSilence(seconds: Double) -> [UnsafeMutablePointer<AVPacket>] {
+        opLock.lock()
+        defer { opLock.unlock() }
+        guard seconds > 0, seconds.isFinite, let enc = encoderCtx, let fifoPtr = fifo else { return [] }
+        let rate = enc.pointee.sample_rate
+        guard rate > 0 else { return [] }
+        var results: [UnsafeMutablePointer<AVPacket>] = []
+        pushSilence(samples: Int((seconds * Double(rate)).rounded()), enc: enc, fifo: fifoPtr, results: &results)
+        if var consumed = consumedSource, consumed.rate > 0 {
+            consumed.advance(samples: Int32((seconds * Double(consumed.rate)).rounded()), rate: consumed.rate,
+                             timeBase: srcTimeBase)
+            consumedSource = consumed
+        }
+        return results
+    }
+
     /// AE#1268: a stretch the decoder skipped while its packets ran on, too short for a hole. Filled to
     /// the sample, like `SpatialAudioBridge` does on the object path, because sixteen such skips put a
     /// film's sound 1.06 s ahead of the picture. Not handed to the producer's damaged-stretch check:

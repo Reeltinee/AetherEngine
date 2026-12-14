@@ -472,6 +472,18 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// A verdict reached inside a write, acted on at the read loop's next turn.
     private var avWatchdogVerdict: LiveAVWatchdog.Verdict?
 
+    /// Live: written sound this far behind the written picture, once sound has flowed, means the
+    /// source's sound went quiet. AVPlayer waits on every track, so the picture froze where the sound
+    /// ran out. The keeper writes silence up to `silenceKeeperMarginSeconds` behind the picture.
+    static let silenceKeeperLeadSeconds = 2.0
+    static let silenceKeeperMarginSeconds = 1.0
+    /// The end of the silence the keeper wrote, muxer audio time base; Int64.min when none is pending.
+    /// Stream-copied sound that comes back before it is dropped (it would overlap the silence).
+    private var silenceKeptUntil = Int64.min
+    private var silenceKeeperLogged = false
+    private var silenceKeeperOverlapLogged = false
+    private var starvationAcceptedLogged = false
+
     private var pendingAudioInheritSeamOut: (seamOutAudioTb: Int64, videoBoundarySrcAudioTb: Int64, at: Date)? = nil
     private var lastIndependentAudioRebase: (boundarySrcDts: Int64, at: Date)? = nil
     private var pendingAudioShiftOverride: (seamOutAudioTb: Int64, boundarySrcDts: Int64,
@@ -5557,9 +5569,44 @@ final class HLSSegmentProducer: @unchecked Sendable {
         onPumpFinished?(exitReason)
     }
 
+    /// Live silence keeper (`silenceKeeperLeadSeconds`). Called after each written picture.
+    private func keepAudioUp(videoSeconds: Double, muxer: MP4SegmentMuxer) {
+        guard let audio = audioConfig, videoSeconds.isFinite, muxer.writtenAudioEndPts != Int64.min else { return }
+        let audioTb = muxer.muxerAudioTimeBase
+        guard audioTb.den > 0, audioTb.num > 0 else { return }
+        let tb = av_q2d(audioTb)
+        let audioEnd = Double(muxer.writtenAudioEndPts) * tb
+        guard videoSeconds - audioEnd > Self.silenceKeeperLeadSeconds else { return }
+        let target = videoSeconds - Self.silenceKeeperMarginSeconds
+        let before = muxer.writtenAudioEndPts
+        if let bridge = audio.bridge as? AudioBridge {
+            _ = writeBridgedAudio(bridge.keepUpWithSilence(seconds: target - audioEnd), audio: audio,
+                                  countsAsSound: false)
+        } else if audio.bridge == nil {
+            _ = AudioTailPadding.streamSilence(codecpar: audio.codecpar, startTicks: before,
+                                               endTicks: Int64((target / tb).rounded()), timeBase: audioTb,
+                                               write: { silent in
+                silent.pointee.stream_index = muxer.audioOutputStreamIndex
+                _ = muxer.writePacket(silent)
+                var pkt: UnsafeMutablePointer<AVPacket>? = silent
+                trackedPacketFree(&pkt)
+            })
+        }
+        guard muxer.writtenAudioEndPts > before else { return }
+        silenceKeptUntil = muxer.writtenAudioEndPts
+        if !silenceKeeperLogged {
+            silenceKeeperLogged = true
+            EngineLog.emit(String(format: "[HLSSegmentProducer] live sound stopped at %.3fs with the picture at %.3fs; "
+                                  + "writing silence behind the picture until it comes back (once per producer)",
+                                  audioEnd, videoSeconds), category: .session)
+        }
+    }
+
     /// Route and mux packets a bridge returned. False when the muxer is gone; every packet is freed
-    /// either way.
-    private func writeBridgedAudio(_ packets: [UnsafeMutablePointer<AVPacket>], audio: AudioConfig) -> Bool {
+    /// either way. `countsAsSound` false for the silence keeper's packets, which the watchdog must not
+    /// read as sound.
+    private func writeBridgedAudio(_ packets: [UnsafeMutablePointer<AVPacket>], audio: AudioConfig,
+                                   countsAsSound: Bool = true) -> Bool {
         var muxerGone = false
         for fp in packets {
             var fpVar: UnsafeMutablePointer<AVPacket>? = fp
@@ -5575,7 +5622,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
             let writtenSeconds = fp.pointee.dts != Int64.min
                 ? Double(fp.pointee.dts) * av_q2d(muxer.muxerAudioTimeBase) : Double.nan
             let wrote = muxer.writePacket(fp).rc >= 0
-            if wrote { avWatchdog?.noteAudio(outputSeconds: writtenSeconds) }
+            if wrote, countsAsSound { avWatchdog?.noteAudio(outputSeconds: writtenSeconds) }
             if wrote, let prime {
                 audioMoovPrimeFrame = prime
             }
@@ -6073,8 +6120,20 @@ final class HLSSegmentProducer: @unchecked Sendable {
             ? Double(packet.pointee.dts) * av_q2d(muxer.muxerVideoTimeBase) : Double.nan
         let write = muxer.writePacket(packet)
         if write.rc >= 0 { lastVideoSampleEnd = sampleEnd }
+        if write.rc >= 0, isLive { keepAudioUp(videoSeconds: writtenSeconds, muxer: muxer) }
         if write.rc >= 0, avWatchdogVerdict == nil, let verdict = avWatchdog?.noteVideo(outputSeconds: writtenSeconds) {
-            avWatchdogVerdict = verdict
+            if case .starved = verdict, silenceKeptUntil != Int64.min, audioFollowRefusalLogged.isEmpty {
+                // No other audio stream turned up that the producer refused to follow, so a reopen's probe
+                // would find no sound either (and spend its whole analysis window looking): play on.
+                avWatchdog?.acceptStarvation()
+                if !starvationAcceptedLogged {
+                    starvationAcceptedLogged = true
+                    EngineLog.emit("[HLSSegmentProducer] live A/V watchdog: \(verdict), and no other audio "
+                                   + "stream in the source; the picture plays on over silence", category: .session)
+                }
+            } else {
+                avWatchdogVerdict = verdict
+            }
         }
         if write.rc < 0, !loggedVideoWriteFailure {
             // #369: this rc used to be dropped on the floor; the field failure (movenc rejecting a
@@ -6172,6 +6231,20 @@ final class HLSSegmentProducer: @unchecked Sendable {
         packet.pointee.stream_index = muxer.audioOutputStreamIndex
         av_packet_rescale_ts(packet, audio.inputTimeBase, muxer.muxerAudioTimeBase)
         let dts = packet.pointee.dts
+        if isLive, silenceKeptUntil != Int64.min, dts != Int64.min {
+            if dts < silenceKeptUntil {
+                // Sound back from a stretch the silence keeper already covered.
+                if !silenceKeeperOverlapLogged {
+                    silenceKeeperOverlapLogged = true
+                    EngineLog.emit("[HLSSegmentProducer] live sound came back inside the kept silence; dropping "
+                                   + "it up to where the silence ends", category: .session)
+                }
+                var pkt: UnsafeMutablePointer<AVPacket>? = packet
+                trackedPacketFree(&pkt)
+                return
+            }
+            silenceKeptUntil = Int64.min
+        }
         if !isLive {
             let holeFrames = fillAudioHole(before: packet, audio: audio, muxer: muxer)
             audioCadence?.noteSilence(frames: holeFrames)
