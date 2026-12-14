@@ -22,6 +22,9 @@ struct LiveTimelineFold: Sendable {
         let offsetSeconds: Double
         /// The offset was taken over from the other stream, which had already crossed this seam.
         let adopted: Bool
+        /// The other stream crossed this seam first but had stopped earlier before it, so its estimate
+        /// was off by the stretch it missed; it now takes this stream's offset instead.
+        var correctedOther = false
         var deltaSeconds: Double { rawSeconds - previousSeconds }
     }
 
@@ -30,11 +33,26 @@ struct LiveTimelineFold: Sendable {
     /// seam. The estimate is off by one packet's spacing at most on a clean splice, and two unrelated
     /// seams are at least `thresholdSeconds` apart, so a second leaves room either way.
     static let adoptToleranceSeconds = 1.0
+    /// One epoch per seam: a stream whose seam lands within this distance of where the other stream
+    /// already is on the raw timeline has joined that stream's epoch, and the two share one offset
+    /// however far apart their own estimates are. An estimate assumes its stream ran up to the seam;
+    /// one that stopped early (sound that dropped out 2 s before the picture at an outage) is off by
+    /// the stretch it missed, and before this kept that as a permanent A/V offset. The shared offset
+    /// is the estimate of the stream that ran later before the seam. Half the seam threshold: two
+    /// streams on one clock land within the interleave skew of each other, and two streams on
+    /// different epochs are a seam apart.
+    static let sharedEpochToleranceSeconds = thresholdSeconds / 2
+    /// How much later one stream has to have run before a seam for its estimate to replace the one
+    /// the other stream crossed with. Under this, the first stream's offset stands (a clean splice).
+    static let laterRunToleranceSeconds = 0.25
 
     private struct Track {
         var previousRaw = Double.nan
         var interval = 0.0
         var offset = 0.0
+        /// The raw time this stream had reached when it crossed its latest seam, and where it landed.
+        var seamFromRaw = Double.nan
+        var seamToRaw = Double.nan
     }
 
     private var video = Track()
@@ -51,6 +69,7 @@ struct LiveTimelineFold: Sendable {
             + "delta=\(String(format: "%.2f", seam.deltaSeconds))s -> "
             + "offset=\(String(format: "%.2f", seam.offsetSeconds))s"
             + (seam.adopted ? " (adopted from the other stream)" : "")
+            + (seam.correctedOther ? " (the other stream, which stopped earlier, takes this offset)" : "")
             + " (timeline held continuous)"
             + (number == loggedSeamCap ? " [further seams unlogged]" : "")
     }
@@ -82,9 +101,24 @@ struct LiveTimelineFold: Sendable {
         }
         let expected = track.previousRaw + track.interval
         let estimate = track.offset + (rawSeconds - expected)
-        let adopted = !other.previousRaw.isNaN && abs(estimate - other.offset) < Self.adoptToleranceSeconds
+        let landsOnOther = !other.previousRaw.isNaN
+            && abs(rawSeconds - other.previousRaw) < Self.sharedEpochToleranceSeconds
+        var adopted = !other.previousRaw.isNaN
+            && (landsOnOther || abs(estimate - other.offset) < Self.adoptToleranceSeconds)
+        var correctedOther = false
+        if landsOnOther, !other.seamToRaw.isNaN,
+           abs(rawSeconds - other.seamToRaw) < Self.sharedEpochToleranceSeconds,
+           track.previousRaw > other.seamFromRaw + Self.laterRunToleranceSeconds {
+            // The other stream crossed first, but it had stopped earlier: this stream's estimate is the
+            // truer one for the shared epoch. The other's packets from here on move with it.
+            adopted = false
+            correctedOther = true
+            if stream == .video { audio.offset = estimate } else { video.offset = estimate }
+        }
+        track.seamFromRaw = track.previousRaw
+        track.seamToRaw = rawSeconds
         track.offset = adopted ? other.offset : estimate
         return Seam(stream: stream, previousSeconds: track.previousRaw, rawSeconds: rawSeconds,
-                    offsetSeconds: track.offset, adopted: adopted)
+                    offsetSeconds: track.offset, adopted: adopted, correctedOther: correctedOther)
     }
 }
