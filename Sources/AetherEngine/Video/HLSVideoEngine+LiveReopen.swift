@@ -1066,6 +1066,9 @@ extension HLSVideoEngine {
             liveRecoveryProducer = nil
             restartLock.unlock()
             retireProducer(failed)   // AE#443: the session's totals outlive the producer that held them
+            // The bridge's counter ran on through whatever the failed producer read but never served;
+            // re-arm it so its sound starts where the new producer puts the picture, as a VOD restart does.
+            audioBridge?.startSegment()
             newProd.start()
             EngineLog.emit(
                 "[HLSVideoEngine] live producer rebuilt in place: continuing at seg\(nextIndex) "
@@ -1518,6 +1521,9 @@ extension HLSVideoEngine {
             retireDemuxer(oldDem)
             oldDem?.close()
             if freshReader != nil { oldReader?.close() }
+            // As on an in-place rebuild: a reconnect joins at "now", and the bridge's free-running counter
+            // knows nothing of the stretch it missed. Re-armed, it rebases off the first reopened packet.
+            audioBridge?.startSegment()
             newProd.start()
             EngineLog.emit(
                 "[HLSVideoEngine] live reopen succeeded on attempt \(attempt): "
