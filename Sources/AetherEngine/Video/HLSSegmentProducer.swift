@@ -2220,18 +2220,29 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// The audio shift a bridged track is on after `AudioBridge.noteTimelineJump` applied `appliedSeconds`
     /// of a `requestedTicks` jump from `from` toward `toward`: `toward` when all of it was applied, and
     /// only the applied part of the way when the bridge capped a backward drop.
-    /// A bridge's share of a seam's residual. The bridge is fed rebased timestamps, so on live, where it
-    /// fills gaps shorter than a seam, a forward residual in that range is already a gap it will fill:
-    /// jumping its counter too counted the residual twice. Returns what was or will be applied.
+    /// Where live silence may start in the segment being written: not before the picture of a segment
+    /// after a seam (`EXT-X-DISCONTINUITY`), where the player starts a new timeline. Silence for the
+    /// stretch before the seam stays a hole in the segment that ended there.
+    private func liveFillStart(_ start: Int64, muxer: MP4SegmentMuxer) -> Int64 {
+        guard isLive, liveSegmentDiscontinuousByIndex[muxer.currentSegmentIndex] == true,
+              muxer.segmentVideoStartPts != Int64.min else { return start }
+        return max(start, av_rescale_q(muxer.segmentVideoStartPts, muxer.muxerVideoTimeBase, muxer.muxerAudioTimeBase))
+    }
+
+    /// A bridge's share of a seam's residual. On live a forward residual re-anchors the channel bridge on
+    /// the next packet (its rebased time is where the picture puts the sound), so neither a counter jump
+    /// nor a fill puts silence before the new segment's picture; the bridge is fed rebased timestamps,
+    /// and jumping and filling both had counted the residual twice. Returns what was applied.
     private func bridgeTimelineJump(_ bridge: any AudioTranscodingBridge, deltaSeconds: Double) -> Double {
-        if Self.bridgeFillCoversJump(live: isLive, channelBridge: bridge is AudioBridge, deltaSeconds: deltaSeconds) {
+        if Self.bridgeReanchorsOnJump(live: isLive, channelBridge: bridge is AudioBridge, deltaSeconds: deltaSeconds) {
+            bridge.startSegment()
             return deltaSeconds
         }
         return bridge.noteTimelineJump(deltaSeconds: deltaSeconds)
     }
 
-    static func bridgeFillCoversJump(live: Bool, channelBridge: Bool, deltaSeconds: Double) -> Bool {
-        live && channelBridge && deltaSeconds >= audioHoleThresholdSeconds && deltaSeconds <= liveAudioHoleLimitSeconds
+    static func bridgeReanchorsOnJump(live: Bool, channelBridge: Bool, deltaSeconds: Double) -> Bool {
+        live && channelBridge && deltaSeconds >= audioHoleThresholdSeconds
     }
 
     static func shiftAfterBridgeJump(from: Int64, toward: Int64, requestedTicks: Int64, appliedSeconds: Double,
@@ -5608,11 +5619,16 @@ final class HLSSegmentProducer: @unchecked Sendable {
         guard videoSeconds - audioEnd > Self.silenceKeeperLeadSeconds else { return }
         let target = videoSeconds - Self.silenceKeeperMarginSeconds
         let before = muxer.writtenAudioEndPts
+        let start = liveFillStart(before, muxer: muxer)
         if let bridge = audio.bridge as? AudioBridge {
+            // The bridge's silence continues its counter from the last sound, which a segment after a seam
+            // must not start before its picture; its sound re-anchors on the next packet instead.
+            guard start == before else { return }
             _ = writeBridgedAudio(bridge.keepUpWithSilence(seconds: target - audioEnd), audio: audio,
                                   countsAsSound: false)
         } else if audio.bridge == nil {
-            _ = AudioTailPadding.streamSilence(codecpar: audio.codecpar, startTicks: before,
+            guard Double(Int64((target / tb).rounded()) - start) * tb >= Self.audioHoleThresholdSeconds else { return }
+            _ = AudioTailPadding.streamSilence(codecpar: audio.codecpar, startTicks: start,
                                                endTicks: Int64((target / tb).rounded()), timeBase: audioTb,
                                                write: { silent in
                 silent.pointee.stream_index = muxer.audioOutputStreamIndex
@@ -5724,14 +5740,16 @@ final class HLSSegmentProducer: @unchecked Sendable {
         guard audioTb.den > 0, muxer.writtenAudioEndPts != Int64.min, packet.pointee.dts != Int64.min,
               let span = Self.audioHoleSpan(writtenEnd: muxer.writtenAudioEndPts, nextDts: packet.pointee.dts,
                                             timeBase: audioTb) else { return 0 }
-        let from = Double(span.start) * av_q2d(audioTb)
+        if let limitSeconds, Double(span.end - span.start) * av_q2d(audioTb) > limitSeconds { return 0 }
+        let start = liveFillStart(span.start, muxer: muxer)
+        guard Double(span.end - start) * av_q2d(audioTb) >= Self.audioHoleThresholdSeconds else { return 0 }
+        let from = Double(start) * av_q2d(audioTb)
         let to = Double(span.end) * av_q2d(audioTb)
-        if let limitSeconds, to - from > limitSeconds { return 0 }
         // Filled whether or not the video lost the stretch too: a gap in the audio alone (Opus DTX,
         // joined files) left open put the sound ahead of the picture by its length for the rest of the
         // segment. Whether to skip it is `settleAudioHoles`' call, once the video has passed it.
         var written = 0
-        let outcome = AudioTailPadding.streamSilence(codecpar: audio.codecpar, startTicks: span.start,
+        let outcome = AudioTailPadding.streamSilence(codecpar: audio.codecpar, startTicks: start,
                                                      endTicks: span.end, timeBase: audioTb, write: { silent in
             silent.pointee.stream_index = muxer.audioOutputStreamIndex
             if muxer.writePacket(silent).rc >= 0 { written += 1 }

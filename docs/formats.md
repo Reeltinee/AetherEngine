@@ -922,9 +922,9 @@ Non-streamable codecs route through `AudioBridge` in one of two modes (`LoadOpti
 
 The bridge's encoder counter runs on its own and never rewinds, so a live timestamp jump reaches it as a residual: how far the sound's own seam is from the picture's.
 
-- A positive residual (the sound stopped before the picture did) moves the counter ahead, and AVPlayer plays the stretch as silence.
+- A positive residual (the sound stopped before the picture did) re-anchors the bridge on the next packet (`startSegment`), whose rebased time is where the picture puts the sound. The stretch before it stays a hole in the segment that ended at the seam: a counter jump or a fill would have put sound before the picture of the segment after the seam, where the player starts a new timeline, and since the bridge is fed rebased timestamps, the two together counted the residual twice. Outside live the counter still moves ahead by the residual.
 - A negative residual (the sound would come back after the picture) drops that much decoded sound before the encoder, at most `AudioBridge.maxTimelineDropSeconds` (3 s). It used to be ignored, and the sound stayed late until the next retune.
-- After either, the producer keeps the video-derived shift as the audio's own, so the next seam measures from where the bridge now is. Keeping the measured shift jumped the bridge again by the same residual at the following seam.
+- After any of these, the producer keeps the video-derived shift as the audio's own, so the next seam measures from where the bridge now is. Keeping the measured shift jumped the bridge again by the same residual at the following seam.
 - A codec change on the same PID replaces the bridge's decoder and keeps the encoder and its counter.
 - A live reopen (a reconnect) or an in-place producer rebuild re-arms the bridge with `startSegment()`, as a VOD restart does: a fresh encoder, and a counter that rebases off the first packet the new producer feeds. The free-running counter used to run on through whatever the failed producer read but never served.
 

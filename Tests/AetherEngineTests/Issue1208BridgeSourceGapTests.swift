@@ -237,15 +237,14 @@ struct Issue1208BridgeSourceGapTests {
         #expect(abs(end - fixture.lastSourceEnd) < 0.05, "output ends at \(end)s, source at \(fixture.lastSourceEnd)s")
     }
 
-    @Test("On live a forward seam residual the fill covers is not also jumped")
-    func liveForwardResidualIsTheFills() {
-        #expect(HLSSegmentProducer.bridgeFillCoversJump(live: true, channelBridge: true, deltaSeconds: 1))
-        #expect(!HLSSegmentProducer.bridgeFillCoversJump(live: true, channelBridge: true, deltaSeconds: 0.1))
-        #expect(!HLSSegmentProducer.bridgeFillCoversJump(live: true, channelBridge: true,
-                                                         deltaSeconds: HLSSegmentProducer.liveAudioHoleLimitSeconds + 1))
-        #expect(!HLSSegmentProducer.bridgeFillCoversJump(live: true, channelBridge: true, deltaSeconds: -1))
-        #expect(!HLSSegmentProducer.bridgeFillCoversJump(live: false, channelBridge: true, deltaSeconds: 1))
-        #expect(!HLSSegmentProducer.bridgeFillCoversJump(live: true, channelBridge: false, deltaSeconds: 1))
+    @Test("On live a forward seam residual re-anchors the channel bridge instead of jumping or filling")
+    func liveForwardResidualReanchors() {
+        #expect(HLSSegmentProducer.bridgeReanchorsOnJump(live: true, channelBridge: true, deltaSeconds: 1))
+        #expect(HLSSegmentProducer.bridgeReanchorsOnJump(live: true, channelBridge: true, deltaSeconds: 30))
+        #expect(!HLSSegmentProducer.bridgeReanchorsOnJump(live: true, channelBridge: true, deltaSeconds: 0.1))
+        #expect(!HLSSegmentProducer.bridgeReanchorsOnJump(live: true, channelBridge: true, deltaSeconds: -1))
+        #expect(!HLSSegmentProducer.bridgeReanchorsOnJump(live: false, channelBridge: true, deltaSeconds: 1))
+        #expect(!HLSSegmentProducer.bridgeReanchorsOnJump(live: true, channelBridge: false, deltaSeconds: 1))
     }
 
     @Test("Sound back from an outage near the picture's time is on the running clock")
