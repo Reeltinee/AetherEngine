@@ -19,6 +19,11 @@ the public-API contract.
 
 ### Fixed
 
+- **Live sound that returns after a seam's picture plays on time.** A live segment after a seam starts its
+  sound where the source does, after a hole when the sound stopped early, but movenc places each
+  fragment's first sample where the previous fragment's durations end, so the hole closed and the sound
+  played early by its length (1.1 s measured on Apple's native route). Segments after a seam are now cut
+  on their own timestamps.
 - **Software path: live picture keeps playing when the sound stops.** The live clock held for a rebuffer
   whenever the sound ran dry at the edge, with the picture's buffer full, so a channel whose sound
   stopped froze until it came back. When the newest media runs 3 s past the last sound, the clock now

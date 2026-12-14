@@ -2897,7 +2897,10 @@ final class HLSSegmentProducer: @unchecked Sendable {
             finalizeAndWriteVideo(pending, nextDts: nil, muxer: muxer, sourceMetadata: pendingVideoMetadata)
             bumpPacketsWritten()
         }
-        switch muxer.cutFragmentForNextSegment(newIdx) {
+        // A live segment after a seam keeps its tracks' own times: the hole `liveFillStart` leaves before the
+        // picture of such a segment would otherwise close, and the sound after it play early by its length.
+        let nextOnOwnTimestamps = isLive && liveSegmentDiscontinuousByIndex[newIdx] == true
+        switch muxer.cutFragmentForNextSegment(newIdx, nextOnOwnTimestamps: nextOnOwnTimestamps) {
         case .completed(let path, let bytesWritten):
             EngineLog.emit(
                 "[HLSSegmentProducer] seg-\(currentMuxerSegmentIndex).m4s captured (\(bytesWritten) B)",
