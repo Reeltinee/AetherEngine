@@ -39,6 +39,10 @@ the public-API contract.
   bridged live session kept its free-running counter across a reopen and played the sound late by whatever the failed
   producer had read but never served.
 
+- **A software-path live join just before the 33-bit PTS wrap plays.** libavformat shifts such a stream 2^33 ticks
+  below zero, and the software host's join and clock stalled at the first frame with the clock never moving. Those
+  packets are now lifted back onto the source clock, and the wrap reaches the timeline fold as an ordinary seam.
+
 ### Diagnostics
 
 - **`AETHER_SERVED_DUMP=<dir>` copies what the loopback server delivers.** One directory per server with each init,

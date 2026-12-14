@@ -131,6 +131,37 @@ struct LiveTimelineFoldTests {
         #expect(abs(fold.offsetSeconds(for: .audio) - 600) < 0.1)
     }
 
+    @Test("a join just before the 33-bit wrap is lifted back onto the source clock, and the wrap seams")
+    func wrapOffsetJoin() {
+        let wrap = Int64(1) << 33, tb = 1.0 / 90000
+        // libavformat's SUB_OFFSET: 20 s before the wrap reads as -20 s.
+        let lifted = LiveTimelineFold.liftedFromWrapOffset(pts: -1_800_000, dts: -1_803_003, wrapTicks: wrap,
+                                                           timeBaseSeconds: tb)
+        #expect(lifted.pts == wrap - 1_800_000)
+        #expect(lifted.dts == wrap - 1_803_003)
+        // The fold then sees the wrap as one backward seam and keeps the timeline running.
+        var fold = LiveTimelineFold()
+        for i in 0..<30 { fold.observe(.video, rawSeconds: Double(wrap - 1_800_000 + Int64(i) * 3003) * tb) }
+        let seam = fold.observe(.video, rawSeconds: 0.1)
+        #expect(seam != nil)
+        #expect(abs(fold.offsetSeconds(for: .video) + Double(wrap) * tb - 19.1) < 0.05)
+    }
+
+    @Test("timestamps just below zero, no wrap or nothing to lift, are left alone")
+    func wrapOffsetLeavesTheRest() {
+        let wrap = Int64(1) << 33, tb = 1.0 / 90000
+        // A stream that starts at zero: a decode time two frames below it.
+        #expect(LiveTimelineFold.liftedFromWrapOffset(pts: 3003, dts: -6006, wrapTicks: wrap, timeBaseSeconds: tb)
+                == (pts: 3003, dts: -6006))
+        #expect(LiveTimelineFold.liftedFromWrapOffset(pts: -6006, dts: -9009, wrapTicks: wrap, timeBaseSeconds: tb)
+                == (pts: -6006, dts: -9009))
+        // No wrap (Matroska, or not live).
+        #expect(LiveTimelineFold.liftedFromWrapOffset(pts: -1_800_000, dts: -1_800_000, wrapTicks: 0, timeBaseSeconds: tb)
+                == (pts: -1_800_000, dts: -1_800_000))
+        #expect(LiveTimelineFold.liftedFromWrapOffset(pts: Int64.min, dts: Int64.min, wrapTicks: wrap, timeBaseSeconds: tb)
+                == (pts: Int64.min, dts: Int64.min))
+    }
+
     @Test("jumps under the threshold are content, not seams")
     func smallJumpsAreLeftAlone() {
         var fold = LiveTimelineFold()
