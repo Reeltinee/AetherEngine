@@ -78,11 +78,15 @@ struct Issue1208BridgeSourceGapTests {
     }
 
     /// Feeds every packet plus the EOF flush and returns where the output ends, in seconds.
-    private func outputEnd(_ fixture: Fixture, fillsGaps: Bool,
+    private func outputEnd(_ fixture: Fixture, fillsGaps: Bool, liveLimit: Double? = nil,
                            beforeFeed: (Int, AudioBridge) -> Void = { _, _ in }) throws -> (end: Double, filled: [AudioBridge.FilledGap]) {
         let bridge = try AudioBridge(srcCodecpar: fixture.codecpar, srcTimeBase: fixture.timeBase, mode: .surroundCompat)
         defer { bridge.close() }
-        bridge.setFillsSourceGaps(fillsGaps)
+        if let liveLimit {
+            bridge.setFillsSourceGaps(fillsGaps, upToSeconds: liveLimit)
+        } else {
+            bridge.setFillsSourceGaps(fillsGaps)
+        }
         var out: [UnsafeMutablePointer<AVPacket>] = []
         defer {
             for p in out {
@@ -114,7 +118,21 @@ struct Issue1208BridgeSourceGapTests {
         #expect(abs(gap.from - 1) < 0.03 && abs(gap.to - 2) < 0.03, "filled \(gap.from)-\(gap.to)s")
     }
 
-    @Test("Without the fill (live, which corrects through noteTimelineJump) the counter runs on")
+    @Test("Live fills a lost second (an origin 404) and leaves a seam-sized jump to noteTimelineJump")
+    func liveFillsUnderTheSeamThreshold() throws {
+        let limit = HLSSegmentProducer.liveAudioHoleLimitSeconds
+        let lost = try Fixture(seconds: 3, gapAfter: 1, gapSeconds: 1)
+        let filled = try outputEnd(lost, fillsGaps: true, liveLimit: limit)
+        #expect(filled.filled.count == 1)
+        #expect(abs(filled.end - lost.lastSourceEnd) < 0.05,
+                "output ends at \(filled.end)s, source at \(lost.lastSourceEnd)s")
+        let seam = try Fixture(seconds: 3, gapAfter: 1, gapSeconds: limit + 3)
+        let unfilled = try outputEnd(seam, fillsGaps: true, liveLimit: limit)
+        #expect(unfilled.filled.isEmpty)
+        #expect(abs(unfilled.end - (seam.lastSourceEnd - limit - 3)) < 0.05)
+    }
+
+    @Test("Without the fill the counter runs on")
     func liveKeepsTheCounter() throws {
         let fixture = try Fixture(seconds: 3, gapAfter: 1, gapSeconds: 1)
         let result = try outputEnd(fixture, fillsGaps: false)

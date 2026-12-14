@@ -294,6 +294,9 @@ final class AudioBridge: @unchecked Sendable {
     /// A PTS jump alone would not do: the fMP4 muxer would give the frame before it the whole gap as
     /// its duration, the failure `fillAudioHole` exists for. Off for live, like the stream-copy fill.
     private var fillsSourceGaps = false
+    /// The longest gap `fillSourceGapIfNeeded` fills. Live sets it below the producer's seam threshold,
+    /// where a longer jump is a rebase that `noteTimelineJump` covers instead.
+    private var gapFillLimitSeconds = AudioBridge.maxGapFillSeconds
 
     /// Where the consumed source stands: a packet time plus the samples pushed since, counted at the
     /// rate they were decoded at. It follows the packets, never the encoder counter, so a
@@ -978,6 +981,17 @@ final class AudioBridge: @unchecked Sendable {
         opLock.lock()
         defer { opLock.unlock() }
         fillsSourceGaps = on
+        gapFillLimitSeconds = Self.maxGapFillSeconds
+    }
+
+    /// Live: fill gaps up to `limit` seconds. A live source loses segments (an origin's 404, a PID
+    /// the producer follows after a second of silence) without its timestamps jumping far enough to
+    /// rebase, and the free-running counter then put the sound that much ahead of the picture.
+    func setFillsSourceGaps(_ on: Bool, upToSeconds limit: Double) {
+        opLock.lock()
+        defer { opLock.unlock() }
+        fillsSourceGaps = on
+        gapFillLimitSeconds = min(limit, Self.maxGapFillSeconds)
     }
 
     /// The gaps filled since the last call, oldest first.
@@ -1020,10 +1034,10 @@ final class AudioBridge: @unchecked Sendable {
         let from = Double(span.start) * tb
         let to = Double(span.end) * tb
         consumedSource = SourcePosition(pts: packetPts, rate: consumed.rate)
-        guard to - from <= Self.maxGapFillSeconds else {
+        guard to - from <= gapFillLimitSeconds else {
             EngineLog.emit(
                 "[AudioBridge] AE#1208 source gap \(String(format: "%.3f", from))-\(String(format: "%.3f", to))s "
-                + "not filled: longer than \(Int(Self.maxGapFillSeconds)) s",
+                + "not filled: longer than \(Int(gapFillLimitSeconds)) s",
                 category: .session
             )
             return
