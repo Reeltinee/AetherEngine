@@ -746,6 +746,9 @@ final class SoftwarePlaybackHost {
     nonisolated(unsafe) private var sessionStartPts: Double = .nan
 
     nonisolated(unsafe) private var newestSourcePts: Double = .nan
+    /// The newest picture the source delivered (seconds), for the live clock's stopped-sound rule; under
+    /// `liveEdgeLock` like `newestSourcePts`, which also follows the audio stream the session opened on.
+    nonisolated(unsafe) private var newestPicturePts: Double = .nan
     /// Where a live session's picture starts once the source's connect burst has landed; read and
     /// advanced by the live feeder under `liveEdgeLock`, reset with the session.
     nonisolated(unsafe) private var liveJoinPolicy = SoftwareLiveJoinPolicy()
@@ -3344,6 +3347,7 @@ final class SoftwarePlaybackHost {
         sessionStartPts = .nan
         liveJoinPolicy = SoftwareLiveJoinPolicy()
         newestSourcePts = .nan
+        newestPicturePts = .nan
         liveEdgeLock.unlock()
 
         if let aOut = audioOutput {
@@ -3442,12 +3446,15 @@ final class SoftwarePlaybackHost {
                 self.liveResumeCatchUp.send(target)
             }
         }
-        let noteEdge: @Sendable (Double) -> Void = { [weak self] ptsSec in
+        let noteEdge: @Sendable (Double, Bool) -> Void = { [weak self] ptsSec, isVideo in
             guard let self, ptsSec.isFinite else { return }
             self.liveEdgeLock.lock()
             if self.sessionStartPts.isNaN { self.sessionStartPts = ptsSec }
             if self.newestSourcePts.isNaN || ptsSec > self.newestSourcePts {
                 self.newestSourcePts = ptsSec
+            }
+            if isVideo, self.newestPicturePts.isNaN || ptsSec > self.newestPicturePts {
+                self.newestPicturePts = ptsSec
             }
             self.liveEdgeLock.unlock()
         }
@@ -3604,6 +3611,12 @@ final class SoftwarePlaybackHost {
                 defer { self.liveEdgeLock.unlock() }
                 return self.newestSourcePts
             }
+            let newestPicturePts: @Sendable () -> Double = { [weak self] in
+                guard let self else { return .nan }
+                self.liveEdgeLock.lock()
+                defer { self.liveEdgeLock.unlock() }
+                return self.newestPicturePts
+            }
             let placeCursor: @Sendable (Int, UInt64) -> Bool = { [weak self] seq, generation in
                 self?.placeFeedCursor(seq, ifGeneration: generation) ?? false
             }
@@ -3658,6 +3671,7 @@ final class SoftwarePlaybackHost {
                     liveJoinPlacement: liveJoinPlacement,
                     liveHoldback: liveHoldback,
                     newestSourcePts: newestSourcePts,
+                    newestPicturePts: newestPicturePts,
                     placeCursor: placeCursor,
                     seekGeneration: getSeekGeneration,
                     currentRate: currentRate,
@@ -3755,7 +3769,7 @@ final class SoftwarePlaybackHost {
         videoTimeBaseSeconds: Double,
         audioTimeBaseSeconds: Double,
         alternateAudioStreams: [Int32: Double] = [:],
-        noteEdge: @Sendable (Double) -> Void,
+        noteEdge: @Sendable (Double, Bool) -> Void,
         readerMayAdvance: @Sendable () -> Bool = { true },
         stopRequested: @Sendable () -> Bool,
         onError: @Sendable (String) -> Void,
@@ -3910,7 +3924,7 @@ final class SoftwarePlaybackHost {
                 let rawPts = packet.pointee.pts
                 if rawPts != Int64.min, tbSec > 0 {
                     let ptsSec = Double(rawPts) * tbSec
-                    noteEdge(ptsSec)
+                    noteEdge(ptsSec, isVideo)
                     playedMedia?.record(isVideo ? .video : .audio, pts: ptsSec, bytes: Int(packet.pointee.size))
                     if let data = packet.pointee.data, packet.pointee.size > 0 {
                         let isKey = isVideo && (packet.pointee.flags & AV_PKT_FLAG_KEY) != 0
@@ -3965,6 +3979,7 @@ final class SoftwarePlaybackHost {
         liveJoinPlacement: @Sendable () -> SoftwareLiveJoinPolicy.Decision? = { .fromStart },
         liveHoldback: @Sendable () -> SoftwareLiveHoldback = { .continuous },
         newestSourcePts: @Sendable () -> Double = { .nan },
+        newestPicturePts: @Sendable () -> Double = { .nan },
         placeCursor: @Sendable (Int, UInt64) -> Bool = { _, _ in false },
         seekGeneration: @Sendable () -> UInt64,
         currentRate: @Sendable () -> Float,
@@ -4089,7 +4104,7 @@ final class SoftwarePlaybackHost {
                     sourceEnded: sourceEnded(),
                     bufferedAheadSeconds: ahead,
                     resumeCushionSeconds: cushion,
-                    newestSourcePts: newest
+                    newestPicturePts: newestPicturePts()
                 ) {
                 case .pauseForRebuffer:
                     rebuffering = true
@@ -4474,7 +4489,7 @@ final class SoftwarePlaybackHost {
         audioTimeBaseSeconds: Double,
         isLive: Bool,
         foldTimeline: Bool,
-        noteEdge: @Sendable (Double) -> Void,
+        noteEdge: @Sendable (Double, Bool) -> Void,
         isPlaying: @Sendable () -> Bool,
         stopRequested: @Sendable () -> Bool,
         clockArmed: @Sendable () -> Bool,
@@ -5230,7 +5245,7 @@ final class SoftwarePlaybackHost {
                     let rawPts = packet.pointee.pts
                     if rawPts != Int64.min, tbSec > 0 {
                         let ptsSec = Double(rawPts) * tbSec
-                        noteEdge(ptsSec)
+                        noteEdge(ptsSec, isVideo)
                         if let ring {
                             let isKey = isVideo && (packet.pointee.flags & AV_PKT_FLAG_KEY) != 0
                             if let data = packet.pointee.data, packet.pointee.size > 0 {

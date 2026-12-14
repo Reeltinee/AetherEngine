@@ -35,6 +35,24 @@ final class LiveDiscontinuityTests: XCTestCase {
                                  HLSSegmentProducer.monotonicGlitchCeilingSeconds)
     }
 
+    func testAStepOfExactlyTheCeilingIsTheMonotonicGates() {
+        let tick = 1.0 / 90_000
+        XCTAssertFalse(HLSSegmentProducer.isTimelineDiscontinuity(jumpTicks: -45_000, tickSeconds: tick))
+        XCTAssertTrue(HLSSegmentProducer.isTimelineDiscontinuity(jumpTicks: -45_001, tickSeconds: tick))
+        XCTAssertTrue(HLSSegmentProducer.isTimelineDiscontinuity(jumpTicks: -90_000, tickSeconds: tick))
+        XCTAssertFalse(HLSSegmentProducer.isTimelineDiscontinuity(jumpTicks: 899_999, tickSeconds: tick))
+        XCTAssertTrue(HLSSegmentProducer.isTimelineDiscontinuity(jumpTicks: 900_000, tickSeconds: tick))
+        XCTAssertFalse(HLSSegmentProducer.isTimelineDiscontinuity(jumpTicks: -900_000, tickSeconds: 0))
+    }
+
+    /// A short step back rebases but leaves the replay guard the history the other track may need.
+    func testAShortStepBackKeepsTheReplayHistory() {
+        let tick = 1.0 / 90_000
+        XCTAssertFalse(HLSSegmentProducer.seamResetsReplayHistory(jumpTicks: -117_000, tickSeconds: tick))
+        XCTAssertTrue(HLSSegmentProducer.seamResetsReplayHistory(jumpTicks: -135_000, tickSeconds: tick))
+        XCTAssertTrue(HLSSegmentProducer.seamResetsReplayHistory(jumpTicks: 1_080_000, tickSeconds: tick))
+    }
+
     func testDiscontinuityTagPrecedesOnlyTheBoundarySegment() {
         let provider = MockLiveProvider(count: 5, discontinuousIndex: 2)
         let playlist = HLSLocalServer.buildMediaPlaylistText(provider: provider)

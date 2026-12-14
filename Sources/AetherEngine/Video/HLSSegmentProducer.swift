@@ -341,6 +341,24 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// durations and dropped presentation times (sound and picture apart by half a second from there on).
     static let discontinuityBackwardThresholdSeconds: Double = monotonicGlitchCeilingSeconds
 
+    /// Whether a source dts jump starts a new timeline: forward at `discontinuityThresholdSeconds` or more,
+    /// backward strictly past the glitch ceiling (a step of exactly the ceiling is the monotonic gate's,
+    /// which runs after this). `tickSeconds` 0 (an unknown time base) is never a discontinuity.
+    static func isTimelineDiscontinuity(jumpTicks: Int64, tickSeconds: Double) -> Bool {
+        guard tickSeconds > 0 else { return false }
+        if jumpTicks < 0 {
+            return jumpTicks < -Int64(discontinuityBackwardThresholdSeconds / tickSeconds)
+        }
+        return jumpTicks >= Int64(discontinuityThresholdSeconds / tickSeconds)
+    }
+
+    /// Whether a seam clears the replay guard's history. A step back shorter than the guard's own trigger
+    /// keeps it: the other track may yet step back far enough to show a replay, and needs the history to.
+    static func seamResetsReplayHistory(jumpTicks: Int64, tickSeconds: Double) -> Bool {
+        guard jumpTicks < 0, tickSeconds > 0 else { return true }
+        return Double(-jumpTicks) * tickSeconds >= LivePacketReplayGuard.backwardTriggerSeconds
+    }
+
     /// #368: rebase math of the video-stream timeline rebase; pure so the 2^33 chunk-seam wrap can be
     /// pinned in a unit test against the device trace. Output dts continues one fallback frame past
     /// the last output, whatever the source leaped to.
@@ -4413,13 +4431,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
                 if rebasesTimelineOnDiscontinuity, isVideoPkt, lastVideoSourceDts != Int64.min,
                    videoShiftPts != Int64.min, packet.pointee.dts != Int64.min {
                     let jumpTicks = SourceTimestampBounds.difference(packet.pointee.dts, lastVideoSourceDts)
-                    let thresholdSeconds = jumpTicks < 0
-                        ? Self.discontinuityBackwardThresholdSeconds
-                        : Self.discontinuityThresholdSeconds
-                    let thresholdTicks = sourceVideoTbSeconds > 0
-                        ? Int64(thresholdSeconds / sourceVideoTbSeconds)
-                        : Int64.max
-                    if abs(jumpTicks) >= thresholdTicks {
+                    if Self.isTimelineDiscontinuity(jumpTicks: jumpTicks, tickSeconds: sourceVideoTbSeconds) {
                         if isSourceReplay(newDts: packet.pointee.dts,
                                           jumpTicks: jumpTicks,
                                           firstSeenDts: firstSeenVideoSourceDts,
@@ -4428,7 +4440,9 @@ final class HLSSegmentProducer: @unchecked Sendable {
                             exitReason = .sourceReplay
                             break readLoop
                         }
-                        resetLiveReplayGuardAtSeam(isVideoSeam: true)
+                        if Self.seamResetsReplayHistory(jumpTicks: jumpTicks, tickSeconds: sourceVideoTbSeconds) {
+                            resetLiveReplayGuardAtSeam(isVideoSeam: true)
+                        }
                         let (newShift, continuationDts) = Self.rebasedVideoShift(
                             srcDts: packet.pointee.dts,
                             lastSrcDts: lastVideoSourceDts,
@@ -4503,12 +4517,6 @@ final class HLSSegmentProducer: @unchecked Sendable {
                    let audio = audioConfig {
                     let jumpTicks = SourceTimestampBounds.difference(packet.pointee.dts, lastAudioSourceDts)
                     let tb = audio.sourceTimeBase
-                    let thresholdSeconds = jumpTicks < 0
-                        ? Self.discontinuityBackwardThresholdSeconds
-                        : Self.discontinuityThresholdSeconds
-                    let thresholdTicks = tb.num > 0
-                        ? Int64(thresholdSeconds * Double(tb.den) / Double(tb.num))
-                        : Int64.max
                     // Sound back from an outage the silence keeper covered, on the clock the picture still
                     // runs on: the jump is the outage, not a seam. Rebased, it landed on the last real sound,
                     // inside the kept silence, and was dropped for as long as the keeper ran on.
@@ -4517,7 +4525,10 @@ final class HLSSegmentProducer: @unchecked Sendable {
                             outputSeconds: Double(SourceTimestampBounds.difference(packet.pointee.dts, audioShiftPts))
                                 * (tb.den > 0 ? Double(tb.num) / Double(tb.den) : 0),
                             pictureSeconds: lastWrittenVideoOutputSeconds)
-                    if abs(jumpTicks) >= thresholdTicks, !returnsOnRunningClock {
+                    if Self.isTimelineDiscontinuity(jumpTicks: jumpTicks,
+                                                    tickSeconds: tb.num > 0 && tb.den > 0
+                                                        ? Double(tb.num) / Double(tb.den) : 0),
+                       !returnsOnRunningClock {
                         if isSourceReplay(newDts: packet.pointee.dts,
                                           jumpTicks: jumpTicks,
                                           firstSeenDts: firstSeenAudioSourceDts,
@@ -4527,7 +4538,11 @@ final class HLSSegmentProducer: @unchecked Sendable {
                             exitReason = .sourceReplay
                             break readLoop
                         }
-                        resetLiveReplayGuardAtSeam(isVideoSeam: false)
+                        if Self.seamResetsReplayHistory(jumpTicks: jumpTicks,
+                                                        tickSeconds: tb.num > 0 && tb.den > 0
+                                                            ? Double(tb.num) / Double(tb.den) : 0) {
+                            resetLiveReplayGuardAtSeam(isVideoSeam: false)
+                        }
                         if pendingAudioShiftOverride != nil {
                             EngineLog.emit(
                                 "[HLSSegmentProducer] audio rebase: discarding stale shift override (new boundary)",
