@@ -122,8 +122,10 @@ struct LiveTimelineFold: Sendable {
         var adopted = !other.previousRaw.isNaN
             && (landsOnOther || abs(estimate - other.offset) < Self.adoptToleranceSeconds)
         var correctedOther = false
+        // Estimates within `adoptToleranceSeconds` are one clean splice: the first crosser's offset stands.
         if landsOnOther, !other.seamToRaw.isNaN,
            abs(rawSeconds - other.seamToRaw) < Self.sharedEpochToleranceSeconds,
+           abs(estimate - other.offset) >= Self.adoptToleranceSeconds,
            track.previousRaw > other.seamFromRaw + Self.laterRunToleranceSeconds {
             // The other stream crossed first, but it had stopped earlier: this stream's estimate is the
             // truer one for the shared epoch. The other's packets from here on move with it.
