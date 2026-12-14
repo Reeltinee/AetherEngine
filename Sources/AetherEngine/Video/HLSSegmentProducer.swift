@@ -400,6 +400,11 @@ final class HLSSegmentProducer: @unchecked Sendable {
     private var liveCodecSwitchCount = 0
     /// AE#1269: the join gate opened on a keyframe of another codec than the session probed.
     private var pendingJoinIsCodecChange = false
+    /// Live stream copy: reads each audio packet's header for a format change on the same PID.
+    private var streamCopyFormatGate: AudioFormatChangeGate?
+    /// Set by the host before `start()` on a producer rebuilt for an audio format change: its first
+    /// init describes a format the session init does not, so it goes in as a version of its own.
+    var firstInitForcedVersioned = false
 
     /// Ad creative's video config from in-band SPS/PPS (mid-stream demuxer codecpar has width/height == 0).
     private var pendingAdVideoConfig: ReconstructedVideoConfig?
@@ -1491,6 +1496,11 @@ final class HLSSegmentProducer: @unchecked Sendable {
         /// whose first samples are clear passes the open-time checks and ends here. It is terminal, since
         /// a revive reads the same sample again. VOD only; a live pump keeps `readError` and its reopen.
         case decryptionRefused(kind: PlaybackErrorKind)
+        /// Live: the stream-copied audio's packets now carry another format on the same PID (a provider
+        /// switch upstream: AC-3 to AAC, or AAC-LC to HE-AAC at another rate). The sample entry written
+        /// from the old format cannot describe them. The host rebuilds the audio route for the new
+        /// format and the producer in place behind a versioned init.
+        case audioFormatChanged(AudioBitstreamFormat)
 
         var description: String {
             switch self {
@@ -1505,6 +1515,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
             case .segmentStall: return "segmentStall"
             case .backpressureWedge: return "backpressureWedge"
             case .decryptionRefused(let kind): return "decryptionRefused(\(kind.rawValue))"
+            case .audioFormatChanged(let format): return "audioFormatChanged(\(format))"
             }
         }
     }
@@ -1808,6 +1819,8 @@ final class HLSSegmentProducer: @unchecked Sendable {
         // AE#1208: off for live, like the stream-copy fill. A sequential session's `noteTimelineJump`
         // only covers jumps past `discontinuityThresholdSeconds`, so it fills too.
         audio?.bridge?.setFillsSourceGaps(!isLive)
+        // A live channel can change its audio codec on the same PID (a provider switch upstream).
+        audio?.bridge?.setFollowsCodecChanges(isLive)
         self.liveCurrentSegmentIndex = baseIndex
         self.videoFallbackDurationPts = videoFallbackDurationPts
         self.audioFallbackDurationPts = audioFallbackDurationPts
@@ -2009,8 +2022,9 @@ final class HLSSegmentProducer: @unchecked Sendable {
             // from in-band SPS/PPS because the probe left codecpar at 0x0. Consumed once, here.
             let joinConfig = pendingJoinVideoConfig
             pendingJoinVideoConfig = nil
-            let joinedOnCodecChange = pendingJoinIsCodecChange
+            let joinedOnCodecChange = pendingJoinIsCodecChange || firstInitForcedVersioned
             pendingJoinIsCodecChange = false
+            firstInitForcedVersioned = false
             // AE#1269: a live producer rebuilt inside a running session (a reopen, an in-place rebuild)
             // must not write its init over `init.mp4`: AVPlayer already holds that one, and when the
             // channel changed codec since, or a versioned init is in effect at this segment, the old
@@ -4119,6 +4133,26 @@ final class HLSSegmentProducer: @unchecked Sendable {
                     audioFollowVideoTicksSinceBound = 0
                     audioFollowSeamSinceBound = false
                     audioFollowCandidate = nil
+                    // A stream-copied live track keeps the sample entry its first frames described; packets
+                    // of another format under it play as noise or not at all. The bridge follows on its own.
+                    if isLive, let audio = audioConfig, audio.bridge == nil,
+                       let data = packet.pointee.data, packet.pointee.size > 0 {
+                        if streamCopyFormatGate == nil {
+                            streamCopyFormatGate = AudioFormatChangeGate(declaredCodec: audio.codecpar.pointee.codec_id,
+                                                                         strict: true)
+                        }
+                        let sniffed = AudioBitstreamFormat.sniff(
+                            UnsafeRawBufferPointer(start: data, count: Int(packet.pointee.size)))
+                        if let changed = streamCopyFormatGate?.observe(sniffed) {
+                            EngineLog.emit(
+                                "[HLSSegmentProducer] live audio format changed on the same stream: now \(changed) "
+                                + "(stream copy of \(String(cString: avcodec_get_name(audio.codecpar.pointee.codec_id)))); "
+                                + "handing the audio route back to the session",
+                                category: .session)
+                            exitReason = .audioFormatChanged(changed)
+                            break readLoop
+                        }
+                    }
                 } else if isVideoPkt {
                     let ticks = packet.pointee.duration > 0 ? packet.pointee.duration : videoFallbackDurationPts
                     audioFollowVideoTicksSinceBound = SourceTimestampBounds.sum(audioFollowVideoTicksSinceBound, max(ticks, 0))

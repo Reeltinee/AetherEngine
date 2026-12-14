@@ -47,6 +47,8 @@ struct SoftwareAudioProducerFactory {
             decoder.shaping = audioShaping
             decoder.bridgeMode = audioBridgeMode
             decoder.normalizationGainDB = normalizationGainDB
+            // A live channel can change its audio codec on the same stream (a provider switch upstream).
+            decoder.followsCodecChanges = isLive
             try decoder.open(stream: stream)
             return (decoder, .pcm)
         }

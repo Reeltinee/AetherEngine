@@ -187,6 +187,15 @@ final class AudioBridge: @unchecked Sendable {
     // MARK: - State
 
     private var decoderCtx: UnsafeMutablePointer<AVCodecContext>?
+    /// The codec the decoder was opened for; moves when a live stream changes codec on the same PID.
+    private var decoderCodecID: AVCodecID = AV_CODEC_ID_NONE
+    /// Reads each packet's own header for a codec change the container did not announce.
+    private var formatGate: AudioFormatChangeGate?
+    /// Live: follow a codec change on the same stream by replacing the decoder (a provider switch
+    /// upstream can move a channel from AC-3 to AAC without a new PID). The producer turns it on.
+    private var followsCodecChanges = false
+    /// Decoders replaced for a codec change this session.
+    private(set) var codecChangeCount = 0
     private var encoderCtx: UnsafeMutablePointer<AVCodecContext>?
     private var swrCtx: OpaquePointer?
     /// The (sample_fmt, sample_rate, ch_layout) the swr context's INPUT side is currently configured for.
@@ -404,6 +413,7 @@ final class AudioBridge: @unchecked Sendable {
             throw AudioBridgeError.decoderAllocFailed
         }
         decoderCtx = dec
+        decoderCodecID = srcCodecID
         let copyRet = avcodec_parameters_to_context(dec, srcCodecpar)
         guard copyRet >= 0 else {
             cleanup()
@@ -818,7 +828,7 @@ final class AudioBridge: @unchecked Sendable {
         }
     }
 
-    private let decoderPacketThreshold: Int
+    private var decoderPacketThreshold: Int
 
     /// AE#474: the ENCODER arm's unit. `drainFIFOIntoEncoder(requireFull: true)` cannot encode below
     /// `frame_size`, so nothing can be emitted until that many samples have been enqueued, and the
@@ -917,6 +927,40 @@ final class AudioBridge: @unchecked Sendable {
         lastPacketSource = nil
         silentPacketsSinceDecode = 0
         filledGaps.removeAll()
+    }
+
+    /// Live: whether `feed` follows a codec change on the same stream (see `followsCodecChanges`).
+    func setFollowsCodecChanges(_ on: Bool) {
+        opLock.lock()
+        defer { opLock.unlock() }
+        followsCodecChanges = on
+    }
+
+    /// Replaces the decoder for a stream whose packets now carry another codec. The resampler follows
+    /// on the first frame (`swrInput`), the encoder and its timeline stay. Runs under `opLock`. On
+    /// failure the old decoder stays, and its rejections count as before.
+    private func replaceDecoder(for format: AudioBitstreamFormat) -> UnsafeMutablePointer<AVCodecContext>? {
+        let previous = String(cString: avcodec_get_name(decoderCodecID))
+        guard let codec = avcodec_find_decoder(format.codecID), let dec = avcodec_alloc_context3(codec) else {
+            EngineLog.emit("[AudioBridge] codec change to \(format): no decoder, keeping \(previous)", category: .session)
+            return nil
+        }
+        dec.pointee.pkt_timebase = srcTimeBase
+        guard AudioDecoderOptions.open(dec, codec) >= 0 else {
+            var dead: UnsafeMutablePointer<AVCodecContext>? = dec
+            avcodec_free_context(&dead)
+            EngineLog.emit("[AudioBridge] codec change to \(format): decoder failed to open, keeping \(previous)",
+                           category: .session)
+            return nil
+        }
+        avcodec_free_context(&decoderCtx)
+        decoderCtx = dec
+        decoderCodecID = format.codecID
+        decoderPacketThreshold = Self.decoderSilencePacketThreshold(for: format.codecID)
+        codecChangeCount += 1
+        EngineLog.emit("[AudioBridge] codec change #\(codecChangeCount) on the same stream: \(previous) -> \(format); "
+                       + "decoder replaced, encoder and timeline kept", category: .session)
+        return dec
     }
 
     /// AE#1208: whether `feed` fills gaps in the source with silence. The producer turns it on outside live.
@@ -1285,6 +1329,14 @@ final class AudioBridge: @unchecked Sendable {
     func feed(packet: UnsafePointer<AVPacket>) throws -> [UnsafeMutablePointer<AVPacket>] {
         opLock.lock()
         defer { opLock.unlock() }
+        if followsCodecChanges, let data = packet.pointee.data, packet.pointee.size > 0 {
+            if formatGate == nil { formatGate = AudioFormatChangeGate(declaredCodec: decoderCodecID, strict: false) }
+            let sniffed = AudioBitstreamFormat.sniff(UnsafeRawBufferPointer(start: data, count: Int(packet.pointee.size)))
+            if let changed = formatGate?.observe(sniffed),
+               AudioBitstreamFormat.family(of: decoderCodecID) != changed.family {
+                _ = replaceDecoder(for: changed)
+            }
+        }
         guard let dec = decoderCtx,
               let enc = encoderCtx,
               let swr = swrCtx,
