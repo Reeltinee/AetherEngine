@@ -2792,6 +2792,9 @@ struct HLSLiveIngestStartupOptimizationTests {
 
         let reopenedEnc = try #require(mainEnc.makeFreshMainReader())
         defer { reopenedEnc.close() }
+        // This checks the key fetch across a reopen, which reads the one listed segment again: a reopen
+        // resumes after what was delivered (liveEdgeAfter), so it is pointed back at the plain edge.
+        reopenedEnc.setJoinPoint(.liveEdge)
         let reopenedDrain = AsyncDrain(reopenedEnc)
         try await waitFor { reopenedDrain.isDone }
 
