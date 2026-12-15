@@ -17,6 +17,19 @@ struct HLSPlaylistTracker {
         /// This media sequence and everything after it, or the oldest listed one when it has already
         /// left the window. The in-engine reopen of a session that joined behind the edge.
         case sequence(Int)
+        /// The live edge, but never before this media sequence: the in-engine reopen of a session at
+        /// the edge. The segments before it were delivered already, and joining the edge's usual
+        /// coverage would hand them to the viewer a second time (a backward jump on every reopen).
+        /// Waits for it when it is not listed yet; an edge further on than it wins.
+        case liveEdgeAfter(Int)
+
+        /// A join at the edge (no backlog to pace), as opposed to one behind it.
+        var joinsAtEdge: Bool {
+            switch self {
+            case .liveEdge, .liveEdgeAfter: return true
+            case .playlistStart, .sequence: return false
+            }
+        }
     }
 
     let edgeOffset: Int                  // max segments behind the live edge on join
@@ -235,6 +248,13 @@ struct HLSPlaylistTracker {
                 }
                 nextSequence = windowEnd
                 return batch(from: max(resume, windowStart), markFirstDiscontinuity: false, edgeRejoin: false)
+            case .liveEdgeAfter(let floor):
+                guard floor < windowEnd else {
+                    nextSequence = floor
+                    return []
+                }
+                nextSequence = windowEnd
+                return batch(from: max(joinStart(), floor), markFirstDiscontinuity: false, edgeRejoin: false)
             }
         }
 
