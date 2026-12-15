@@ -153,6 +153,9 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
     /// AE#1090: media sequence of the first segment not yet delivered to the FIFO, so a reopen of a
     /// session behind the edge resumes there instead of jumping to live.
     private var _nextUndeliveredSequence: Int?
+    /// Set on the session's first reader at its first reopen and handed to each reader vended after
+    /// it (`makeFreshMainReader`). Guarded by `startLock`.
+    private var _lineage: ReopenLineage?
     /// The Retry-After of the last refused playlist request, taken by the refresh loop as it waits.
     private var _playlistRetryAfter: TimeInterval?
 
@@ -453,7 +456,7 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
         // The companion never reopens on its own, and the engine builds no reopen for a session that
         // has one (`ingestReopenFactory`), so a `.sequence` resume never reaches here. Only the first
         // join point carries over; the rendition's own sequence axis would not match anyway.
-        if joinPoint != .liveEdge { companion.setJoinPoint(.playlistStart) }
+        if !joinPoint.joinsAtEdge { companion.setJoinPoint(.playlistStart) }
         startLock.lock()
         let raceClosed = closed
         if !raceClosed { _companionAudioReader = companion }
@@ -509,6 +512,47 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
     /// audio reader's lifetime is owned by its parent and never reopens independently.
     func makeFreshMainReader() -> HLSLiveIngestReader? {
         guard role == .mainVideo else { return nil }
+        // The engine's reopen factory holds the session's FIRST reader, so every later reopen starts
+        // here. The reader the last reopen vended is the one whose delivery position counts: resuming
+        // from the first reader's would go back to where that one stopped, minutes ago.
+        let lineage = startLock.withLock { () -> ReopenLineage in
+            if let existing = _lineage { return existing }
+            let made = ReopenLineage()
+            _lineage = made
+            return made
+        }
+        return lineage.vend(from: self)
+    }
+
+    /// The readers one session's reopens vend, in turn. A reopen resumes from the newest one that
+    /// got anywhere (delivered a segment or ended at a seam); a vended reader that never did (its
+    /// open failed, or it was never installed) changes nothing.
+    final class ReopenLineage: @unchecked Sendable {
+        private let lock = NSLock()
+        /// The newest reader that delivered something; nil while only the first one has.
+        private var anchor: HLSLiveIngestReader?
+        /// The reader the last reopen vended.
+        private var latest: HLSLiveIngestReader?
+
+        func vend(from first: HLSLiveIngestReader) -> HLSLiveIngestReader? {
+            lock.lock()
+            defer { lock.unlock() }
+            if let latest, latest.hasReopenPosition { anchor = latest }
+            let source = anchor ?? first
+            guard let fresh = source.makeFreshReaderFromOwnState() else { return nil }
+            fresh.startLock.withLock { fresh._lineage = self }
+            latest = fresh
+            return fresh
+        }
+    }
+
+    /// The reader delivered a segment or ended at a seam, so a reopen has somewhere to resume from.
+    var hasReopenPosition: Bool {
+        startLock.withLock { _nextUndeliveredSequence != nil || _carriageSeamSequence != nil }
+    }
+
+    private func makeFreshReaderFromOwnState() -> HLSLiveIngestReader? {
+        guard role == .mainVideo else { return nil }
         let activeTransport = transport.isInvalidated ? TuneTransport(deadlines: transport.deadlines) : transport
         let fresh = HLSLiveIngestReader(playlistURL: playlistURL, httpHeaders: currentHeaders, role: .mainVideo,
                                         partnerCoordination: nil, transport: activeTransport,
@@ -529,10 +573,18 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
             // own join point (a live-edge session still rejoins at the edge).
             fresh.setJoinPoint(.sequence(seam))
             fresh.startLock.withLock { fresh._reopenJoinPoint = point }
-        } else if point != .liveEdge {
+        } else if !point.joinsAtEdge {
             // A seam reader that died before its first segment still starts at the seam, never back
             // at the session's own join point, which would replay what played before the seam.
             fresh.setJoinPoint(resume.map { .sequence($0) } ?? ownPoint)
+        } else if let resume {
+            // A session at the edge rejoins the edge, but never before the first segment this reader
+            // had not delivered: the edge's join coverage reaches back over segments already played,
+            // and a reopen used to hand them to the viewer again (a 5-8 s backward jump per reopen).
+            fresh.setJoinPoint(.liveEdgeAfter(resume))
+        } else {
+            // Nothing delivered (a reopen whose reader died before its first segment): keep its floor.
+            fresh.setJoinPoint(ownPoint)
         }
         return fresh
     }
@@ -572,9 +624,13 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
         /// One admission wait. Past it a learned cap may be gone over. `budgetSlotWaitSecondsForTesting`
         /// still wins where a test sets it.
         var slotWait: TimeInterval = HLSLiveIngestReader.budgetSlotWaitSeconds
-        /// Playlist refreshes in a row without a new segment before the ingest ends as stalled. At
-        /// most 6 s apart, so this is a clock too.
+        /// Playlist refreshes in a row without a new segment before the ingest ends as stalled.
         var stalledRefreshes: Int = 6
+        /// And at least this long without a new segment. A source of 1 s segments is polled every
+        /// second, so the count alone ended the ingest after 7 s, which a bursty provider's ordinary
+        /// pause reaches: the reopen re-read the same playlist, whose origin was only slow, and the
+        /// viewer paid a reconnect for nothing.
+        var stalledSeconds: TimeInterval = 20
 
         static let shipped = Deadlines()
     }
@@ -794,6 +850,8 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
             var pacer: LiveBacklogPacer?
             var loggedEncryptedDirectPlay = false
             var refreshInterval: Double = 2
+            // When a refresh last listed a new segment (or the tracker reset its stall count).
+            var lastProgressAt = Self.monotonicNow()
             var pendingPlaylist: HLSMediaPlaylist? = seedPlaylist
 
             while !Task.isCancelled {
@@ -835,7 +893,12 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
                 // is the join: its first segment is where the stream really starts.
                 let isJoin = !sniffedFirstSegment
                 let fresh = tracker.newSegments(in: media)
-                if tracker.stallCount > transport.deadlines.stalledRefreshes { throw HLSIngestError.ingestStalled }
+                let polledAt = Self.monotonicNow()
+                if !fresh.isEmpty || tracker.stallCount == 0 { lastProgressAt = polledAt }
+                if tracker.stallCount > transport.deadlines.stalledRefreshes,
+                   polledAt - lastProgressAt >= transport.deadlines.stalledSeconds {
+                    throw HLSIngestError.ingestStalled
+                }
                 if pacer != nil, !fresh.isEmpty, tracker.lastBatchRejoinedAtEdge {
                     pacer = nil
                     EngineLog.emit(
@@ -846,7 +909,7 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
                 }
                 // AE#1090: the burst a join behind the edge delivers at once; the rest of the batch is paced.
                 var joinBurst: Int?
-                if isJoin, !fresh.isEmpty, joinPoint != .liveEdge {
+                if isJoin, !fresh.isEmpty, !joinPoint.joinsAtEdge {
                     let coverage = tracker.joinCoverageSeconds(in: media)
                     let burst = HLSPlaylistTracker.behindEdgeJoinBurstDepth(
                         durations: fresh.map(\.duration), coverage: coverage, limit: tracker.edgeOffset)

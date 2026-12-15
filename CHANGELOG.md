@@ -19,6 +19,15 @@ the public-API contract.
 
 ### Fixed
 
+- **A live channel at the edge no longer replays seconds it already showed when its ingest reopens.** The edge
+  join's coverage reaches several seconds back from the newest segment, so a reopen of the engine's live ingest
+  re-read the 5 to 8 segments the old reader had delivered, and the viewer watched them again. A reopen now joins
+  the edge but never before the first segment the last reader that delivered anything had not delivered
+  (`JoinPoint.liveEdgeAfter`). The reopen factory held the session's first reader, so a second reopen resumed from
+  where that one had stopped; each reopen now resumes from the newest reader that delivered.
+- **A live source that pauses is not a dead one.** The ingest ended as stalled after seven playlist refreshes without
+  a new segment, which on 1 s segments (polled every second) is 7 s, an ordinary pause for a bursty IPTV provider.
+  It now also needs 20 s without one (`Deadlines.stalledSeconds`).
 - **Live sound that returns after a seam's picture plays on time.** A live segment after a seam starts its
   sound where the source does, after a hole when the sound stopped early, but movenc places each
   fragment's first sample where the previous fragment's durations end, so the hole closed and the sound

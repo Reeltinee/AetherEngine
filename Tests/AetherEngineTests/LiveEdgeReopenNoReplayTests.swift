@@ -1,0 +1,274 @@
+import Testing
+import Foundation
+@testable import AetherEngine
+
+/// A live session at the edge whose ingest reopens (a stalled or dropped source) must not hand the
+/// viewer segments it already delivered. The edge join's coverage reaches several seconds back from the
+/// newest segment, so a reopen that joined "at the edge" re-read 5 to 8 one-second segments the old
+/// reader had delivered, and on a provider that paused every few seconds that was a backward jump every
+/// few seconds. The stall rule that started those reopens counted playlist polls only, which on 1 s
+/// segments is 7 s.
+@Suite("Live edge reopen without replay", .offCooperativePool, .timeLimit(.minutes(3)))
+struct LiveEdgeReopenNoReplayTests {
+
+    private func playlist(sequence: Int, count: Int, duration: Double = 1) -> HLSMediaPlaylist {
+        HLSMediaPlaylist(
+            targetDuration: duration,
+            mediaSequence: sequence,
+            segments: (0..<count).map {
+                HLSMediaSegment(uri: "seg\(sequence + $0).ts", duration: duration, discontinuityBefore: false)
+            },
+            hasEndList: false,
+            isEncrypted: false,
+            hasUnsupportedEncryption: false,
+            hasMap: false
+        )
+    }
+
+    // MARK: - Tracker
+
+    @Test("an edge join after a floor starts at the floor when the edge's coverage reaches behind it")
+    func floorWinsOverCoverage() {
+        // The plain edge join of this listing starts at seg52 (8 segments).
+        var tracker = HLSPlaylistTracker(joinPoint: .liveEdgeAfter(57))
+        let batch = tracker.newSegments(in: playlist(sequence: 0, count: 60))
+        #expect(batch.map(\.uri) == ["seg57.ts", "seg58.ts", "seg59.ts"])
+        #expect(batch.first?.discontinuityBefore == false)
+        #expect(tracker.lastBatchFirstSequence == 57)
+        #expect(tracker.lastBatchRejoinedAtEdge == false)
+
+        let next = tracker.newSegments(in: playlist(sequence: 0, count: 61))
+        #expect(next.map(\.uri) == ["seg60.ts"])
+    }
+
+    @Test("an edge join after a floor the edge has moved past is a plain edge join")
+    func edgeWinsOverAnOldFloor() {
+        var tracker = HLSPlaylistTracker(joinPoint: .liveEdgeAfter(10))
+        let batch = tracker.newSegments(in: playlist(sequence: 0, count: 60))
+        #expect(batch.first?.uri == "seg52.ts")
+        #expect(batch.count == 8)
+    }
+
+    @Test("an edge join after a floor not listed yet waits for it, then continues from it")
+    func waitsForAnUnlistedFloor() {
+        var tracker = HLSPlaylistTracker(joinPoint: .liveEdgeAfter(60))
+        #expect(tracker.newSegments(in: playlist(sequence: 0, count: 60)).isEmpty)
+        #expect(tracker.newSegments(in: playlist(sequence: 0, count: 60)).isEmpty)
+        let next = tracker.newSegments(in: playlist(sequence: 2, count: 60))
+        #expect(next.map(\.uri) == ["seg60.ts", "seg61.ts"])
+    }
+
+    @Test("only joins behind the edge count as behind it")
+    func joinsAtEdge() {
+        #expect(HLSPlaylistTracker.JoinPoint.liveEdge.joinsAtEdge)
+        #expect(HLSPlaylistTracker.JoinPoint.liveEdgeAfter(3).joinsAtEdge)
+        #expect(!HLSPlaylistTracker.JoinPoint.playlistStart.joinsAtEdge)
+        #expect(!HLSPlaylistTracker.JoinPoint.sequence(3).joinsAtEdge)
+    }
+
+    // MARK: - Reader
+
+    @Test("the shipped stall rule needs time as well as polls")
+    func stallRuleHasAClock() {
+        let shipped = HLSLiveIngestReader.Deadlines.shipped
+        #expect(shipped.stalledRefreshes == 6)
+        #expect(shipped.stalledSeconds >= 20)
+    }
+
+    @Test("a 1 s-segment playlist that pauses for 9 s does not end the ingest")
+    func pauseIsNotAStall() async throws {
+        let origin = try #require(GrowingOrigin(segment: makeSegment))
+        defer { origin.stop() }
+        origin.publish(upTo: 12)
+        let url = try #require(URL(string: "http://127.0.0.1:\(origin.port)/media.m3u8"))
+        let reader = HLSLiveIngestReader(playlistURL: url)
+        defer { reader.close() }
+        let drain = Drain(reader)
+        try await waitFor { drain.data.count >= 8 * segmentBytes }
+
+        // A bursty provider's pause: nothing new for 9 s (nine 1 s polls), then a burst.
+        try await Task.sleep(nanoseconds: 9_000_000_000)
+        #expect(reader.terminalError == nil)
+        origin.publish(upTo: 20)
+        try await waitFor { origin.highestRequested >= 19 }
+        #expect(reader.terminalError == nil)
+        #expect(origin.requestedTwice.isEmpty, "re-fetched \(origin.requestedTwice)")
+    }
+
+    @Test("a reopen at the edge never goes back before the last delivered segment, on every reopen")
+    func reopensResumeAfterDelivery() async throws {
+        let origin = try #require(GrowingOrigin(segment: makeSegment))
+        defer { origin.stop() }
+        origin.publish(upTo: 20)
+        let url = try #require(URL(string: "http://127.0.0.1:\(origin.port)/media.m3u8"))
+        let first = HLSLiveIngestReader(playlistURL: url)
+        defer { first.close() }
+
+        // Nothing delivered yet: the reopen is a plain edge join.
+        #expect(first.makeFreshMainReader()?.joinPoint == .liveEdge)
+
+        let drain = Drain(first)
+        try await waitFor { origin.highestRequested >= 19 && drain.data.count >= 8 * segmentBytes }
+        // The first reader joined 12...19 and delivered them all.
+        let firstResume = try #require(resumeSequence(first.makeFreshMainReader()))
+        #expect(firstResume == 20)
+        first.close()
+
+        // The engine's factory holds the first reader. A second reopen after the reader that replaced
+        // it delivered more must resume after THAT reader, not go back to where the first one stopped.
+        let second = try #require(first.makeFreshMainReader())
+        #expect(second.joinPoint == .liveEdgeAfter(20))
+        let secondDrain = Drain(second)
+        defer { second.close() }
+        origin.publish(upTo: 26)
+        try await waitFor { secondDrain.data.count >= 7 * segmentBytes }
+        #expect(origin.requests(for: 12...19).allSatisfy { $0 == 1 }, "the reopen re-read delivered segments")
+        let secondDelivered = secondDrain.data
+        #expect(secondDelivered.prefix(segmentBytes) == makeSegment(20))
+
+        let third = try #require(first.makeFreshMainReader())
+        // The second reader delivered 20...26.
+        #expect(third.joinPoint == .liveEdgeAfter(27))
+        third.close()
+    }
+
+    @Test("a reopen whose reader never delivered keeps the floor it was given")
+    func failedReopenKeepsTheFloor() {
+        let url = URL(string: "http://127.0.0.1:9/media.m3u8")!
+        let reader = HLSLiveIngestReader(playlistURL: url)
+        defer { reader.close() }
+        reader.setJoinPoint(.liveEdgeAfter(41))
+        let fresh = reader.makeFreshMainReader()
+        defer { fresh?.close() }
+        #expect(fresh?.joinPoint == .liveEdgeAfter(41))
+    }
+
+    // MARK: - Support
+
+    private func resumeSequence(_ reader: HLSLiveIngestReader?) -> Int? {
+        defer { reader?.close() }
+        guard case .liveEdgeAfter(let floor)? = reader?.joinPoint else { return nil }
+        return floor
+    }
+
+    private let segmentBytes = 4 * 188
+
+    private func makeSegment(_ index: Int) -> Data {
+        var data = Data(capacity: 4 * 188)
+        for packet in 0..<4 {
+            var ts = [UInt8](repeating: UInt8(truncatingIfNeeded: index), count: 188)
+            ts[0] = 0x47
+            ts[1] = UInt8(truncatingIfNeeded: packet)
+            data.append(contentsOf: ts)
+        }
+        return data
+    }
+
+    private func waitFor(timeout: TimeInterval = 30, _ condition: () -> Bool) async throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition() {
+            if Date() > deadline { throw CancellationError() }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+    }
+
+    /// Reads the reader on its own thread until it is closed.
+    private final class Drain: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _data = Data()
+        var data: Data { lock.withLock { _data } }
+
+        init(_ reader: HLSLiveIngestReader) {
+            Thread.detachNewThread { [self] in
+                var buf = [UInt8](repeating: 0, count: 32 * 1024)
+                while true {
+                    let n = buf.withUnsafeMutableBufferPointer { reader.read($0.baseAddress, size: Int32($0.count)) }
+                    if n <= 0 { break }
+                    lock.withLock { _data.append(contentsOf: buf[0..<Int(n)]) }
+                }
+            }
+        }
+    }
+
+    /// A live origin of 1 s segments that lists `0...newest` (at most the last 60) and counts each
+    /// segment request.
+    private final class GrowingOrigin: @unchecked Sendable {
+        let port: UInt16
+        private let listener: LoopbackListener
+        private let segment: (Int) -> Data
+        private let lock = NSLock()
+        private var newest = -1
+        private var counts: [Int: Int] = [:]
+
+        var highestRequested: Int { lock.withLock { counts.keys.max() ?? -1 } }
+        var requestedTwice: [Int] { lock.withLock { counts.filter { $0.value > 1 }.map(\.key).sorted() } }
+        func requests(for range: ClosedRange<Int>) -> [Int] { lock.withLock { range.map { counts[$0] ?? 0 } } }
+        func publish(upTo index: Int) { lock.withLock { newest = index } }
+
+        init?(segment: @escaping (Int) -> Data) {
+            self.segment = segment
+            guard let listener = LoopbackListener(backlog: 16) else { return nil }
+            self.listener = listener
+            port = listener.port
+            listener.start { [weak self] conn in
+                guard let self else { close(conn); return false }
+                Thread.detachNewThread { [weak self] in self?.serve(conn) }
+                return true
+            }
+        }
+
+        func stop() { listener.stop() }
+
+        private func playlist() -> Data {
+            let last = lock.withLock { newest }
+            let first = max(0, last - 59)
+            var lines = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-TARGETDURATION:1", "#EXT-X-MEDIA-SEQUENCE:\(first)"]
+            if last >= first {
+                for index in first...last {
+                    lines.append("#EXTINF:1.0,")
+                    lines.append("seg\(index).ts")
+                }
+            }
+            return Data(lines.joined(separator: "\n").utf8)
+        }
+
+        private func serve(_ conn: Int32) {
+            defer { close(conn) }
+            var request = Data()
+            var buf = [UInt8](repeating: 0, count: 4096)
+            while request.range(of: Data("\r\n\r\n".utf8)) == nil {
+                let n = read(conn, &buf, buf.count)
+                guard n > 0 else { return }
+                request.append(contentsOf: buf[0..<n])
+                if request.count > 64 * 1024 { return }
+            }
+            guard let head = String(data: request, encoding: .utf8),
+                  let path = head.components(separatedBy: "\r\n").first?.components(separatedBy: " ").dropFirst().first
+            else { return }
+            let body: Data
+            if path.hasSuffix("media.m3u8") {
+                body = playlist()
+            } else if let name = path.components(separatedBy: "/").last, name.hasPrefix("seg"), name.hasSuffix(".ts"),
+                      let index = Int(name.dropFirst(3).dropLast(3)), index >= 0,
+                      index <= lock.withLock({ newest }) {
+                lock.withLock { counts[index, default: 0] += 1 }
+                body = segment(index)
+            } else {
+                let notFound = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                _ = notFound.withCString { write(conn, $0, strlen($0)) }
+                return
+            }
+            let header = "HTTP/1.1 200 OK\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+            _ = header.withCString { write(conn, $0, strlen($0)) }
+            body.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                var sent = 0
+                while sent < raw.count {
+                    let n = write(conn, base + sent, raw.count - sent)
+                    if n <= 0 { return }
+                    sent += n
+                }
+            }
+        }
+    }
+}
