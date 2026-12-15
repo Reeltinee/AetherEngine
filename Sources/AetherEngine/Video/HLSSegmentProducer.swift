@@ -2246,11 +2246,19 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// only the applied part of the way when the bridge capped a backward drop.
     /// Where live silence may start in the segment being written: not before the picture of a segment
     /// after a seam (`EXT-X-DISCONTINUITY`), where the player starts a new timeline. Silence for the
-    /// stretch before the seam stays a hole in the segment that ended there.
-    private func liveFillStart(_ start: Int64, muxer: MP4SegmentMuxer) -> Int64 {
-        guard isLive, liveSegmentDiscontinuousByIndex[muxer.currentSegmentIndex] == true,
-              muxer.segmentVideoStartPts != Int64.min else { return start }
-        return max(start, av_rescale_q(muxer.segmentVideoStartPts, muxer.muxerVideoTimeBase, muxer.muxerAudioTimeBase))
+    /// stretch before the seam stays a hole in the segment that ended there. nil when no silence may go in yet:
+    /// such a segment whose first picture is still held for its successor has no picture start to clip to,
+    /// and any silence written then would lie before it.
+    private func liveFillStart(_ start: Int64, muxer: MP4SegmentMuxer) -> Int64? {
+        guard isLive, liveSegmentDiscontinuousByIndex[muxer.currentSegmentIndex] == true else { return start }
+        return Self.fillStartAfterSeam(start, segmentVideoStartPts: muxer.segmentVideoStartPts,
+                                       videoTimeBase: muxer.muxerVideoTimeBase, audioTimeBase: muxer.muxerAudioTimeBase)
+    }
+
+    static func fillStartAfterSeam(_ start: Int64, segmentVideoStartPts: Int64,
+                                   videoTimeBase: AVRational, audioTimeBase: AVRational) -> Int64? {
+        guard segmentVideoStartPts != Int64.min else { return nil }
+        return max(start, av_rescale_q(segmentVideoStartPts, videoTimeBase, audioTimeBase))
     }
 
     /// A bridge's share of a seam's residual. On live a forward residual re-anchors the channel bridge on
@@ -5643,7 +5651,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
         guard videoSeconds - audioEnd > Self.silenceKeeperLeadSeconds else { return }
         let target = videoSeconds - Self.silenceKeeperMarginSeconds
         let before = muxer.writtenAudioEndPts
-        let start = liveFillStart(before, muxer: muxer)
+        guard let start = liveFillStart(before, muxer: muxer) else { return }
         if let bridge = audio.bridge as? AudioBridge {
             // The bridge's silence continues its counter from the last sound, which a segment after a seam
             // must not start before its picture; its sound re-anchors on the next packet instead.
@@ -5765,7 +5773,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
               let span = Self.audioHoleSpan(writtenEnd: muxer.writtenAudioEndPts, nextDts: packet.pointee.dts,
                                             timeBase: audioTb) else { return 0 }
         if let limitSeconds, Double(span.end - span.start) * av_q2d(audioTb) > limitSeconds { return 0 }
-        let start = liveFillStart(span.start, muxer: muxer)
+        guard let start = liveFillStart(span.start, muxer: muxer) else { return 0 }
         guard Double(span.end - start) * av_q2d(audioTb) >= Self.audioHoleThresholdSeconds else { return 0 }
         let from = Double(start) * av_q2d(audioTb)
         let to = Double(span.end) * av_q2d(audioTb)

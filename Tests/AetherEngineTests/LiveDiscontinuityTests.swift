@@ -2,6 +2,7 @@
 // Pins the producer-flag -> provider -> playlist-builder path for #EXT-X-DISCONTINUITY placement.
 // Does not use the mpegts demuxer (it normalizes PTS jumps before the producer sees them).
 import XCTest
+import AetherLibavutil
 @testable import AetherEngine
 
 /// Hand-built segment list with a discontinuity at a known index; only playlist-builder-relevant members are meaningful.
@@ -51,6 +52,17 @@ final class LiveDiscontinuityTests: XCTestCase {
         XCTAssertFalse(HLSSegmentProducer.seamResetsReplayHistory(jumpTicks: -117_000, tickSeconds: tick))
         XCTAssertTrue(HLSSegmentProducer.seamResetsReplayHistory(jumpTicks: -135_000, tickSeconds: tick))
         XCTAssertTrue(HLSSegmentProducer.seamResetsReplayHistory(jumpTicks: 1_080_000, tickSeconds: tick))
+    }
+
+    /// After a seam, silence starts no earlier than the segment's picture, and none goes in before it is known.
+    func testFillAfterASeamWaitsForThePicture() {
+        let video = AVRational(num: 1, den: 90_000), audio = AVRational(num: 1, den: 48_000)
+        XCTAssertNil(HLSSegmentProducer.fillStartAfterSeam(866_304, segmentVideoStartPts: Int64.min,
+                                                           videoTimeBase: video, audioTimeBase: audio))
+        XCTAssertEqual(HLSSegmentProducer.fillStartAfterSeam(866_304, segmentVideoStartPts: 1_801_800,
+                                                             videoTimeBase: video, audioTimeBase: audio), 960_960)
+        XCTAssertEqual(HLSSegmentProducer.fillStartAfterSeam(970_000, segmentVideoStartPts: 1_801_800,
+                                                             videoTimeBase: video, audioTimeBase: audio), 970_000)
     }
 
     func testDiscontinuityTagPrecedesOnlyTheBoundarySegment() {

@@ -156,7 +156,7 @@ struct LiveSourceReplayTests {
             SoftwarePlaybackHost.runLiveReaderLoop(demuxer: demuxer,
                 videoStreamIndex: video, audioStreamIndex: -1, condition: condition, ring: ring,
                 videoTimeBaseSeconds: Double(tb.num) / Double(tb.den), audioTimeBaseSeconds: 0,
-                noteEdge: { _ in gate.noteRead() }, readerMayAdvance: { gate.mayRead() },
+                noteEdge: { _, _ in gate.noteRead() }, readerMayAdvance: { gate.mayRead() },
                 stopRequested: { gate.shouldStop }, onError: { _ in gate.stop() },
                 onSourceEnded: {})
         }
