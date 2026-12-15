@@ -108,26 +108,26 @@ struct LiveEdgeReopenNoReplayTests {
         #expect(first.makeFreshMainReader()?.joinPoint == .liveEdge)
 
         let drain = Drain(first)
-        try await waitFor { origin.highestRequested >= 19 && drain.data.count >= 8 * segmentBytes }
-        // The first reader joined 12...19 and delivered them all.
+        try await waitFor { origin.highestRequested >= 20 && drain.data.count >= 8 * segmentBytes }
+        // The listing is seg0...seg20; the first reader joined 13...20 and delivered them all.
         let firstResume = try #require(resumeSequence(first.makeFreshMainReader()))
-        #expect(firstResume == 20)
+        #expect(firstResume == 21)
         first.close()
 
         // The engine's factory holds the first reader. A second reopen after the reader that replaced
         // it delivered more must resume after THAT reader, not go back to where the first one stopped.
         let second = try #require(first.makeFreshMainReader())
-        #expect(second.joinPoint == .liveEdgeAfter(20))
+        #expect(second.joinPoint == .liveEdgeAfter(21))
         let secondDrain = Drain(second)
         defer { second.close() }
         origin.publish(upTo: 26)
-        try await waitFor { secondDrain.data.count >= 7 * segmentBytes }
-        #expect(origin.requests(for: 12...19).allSatisfy { $0 == 1 }, "the reopen re-read delivered segments")
+        try await waitFor { secondDrain.data.count >= 6 * segmentBytes }
+        #expect(origin.requests(for: 13...20).allSatisfy { $0 == 1 }, "the reopen re-read delivered segments")
         let secondDelivered = secondDrain.data
-        #expect(secondDelivered.prefix(segmentBytes) == makeSegment(20))
+        #expect(secondDelivered.prefix(segmentBytes) == makeSegment(21))
 
         let third = try #require(first.makeFreshMainReader())
-        // The second reader delivered 20...26.
+        // The second reader delivered 21...26.
         #expect(third.joinPoint == .liveEdgeAfter(27))
         third.close()
     }

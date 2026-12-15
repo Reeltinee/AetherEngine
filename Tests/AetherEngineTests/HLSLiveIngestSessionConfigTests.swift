@@ -486,6 +486,9 @@ struct HLSLiveIngestSessionConfigTests {
         #expect(!retainedReader.isTransportInvalidated)
         let reopenedReader = try #require(retainedReader.makeFreshMainReader())
         defer { reopenedReader.invalidateTransport() }
+        // This checks the transport across a reopen, which reads the one listed segment again: a reopen
+        // resumes after what was delivered (liveEdgeAfter), so it is pointed back at the plain edge.
+        reopenedReader.setJoinPoint(.liveEdge)
         #expect(reopenedReader.session === retainedReader.session)
         let reopenedDrained = try await Self.drain(reopenedReader, expectedBytes: seg0.count)
         #expect(reopenedDrained == seg0)
