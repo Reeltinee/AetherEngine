@@ -174,10 +174,11 @@ struct HLSLiveFragmentedMP4IngestTests {
         let fresh = try #require(reader.makeFreshMainReader())
         defer { fresh.close() }
         #expect(fresh.joinPoint == .sequence(41))
-        // The seam join is one-off: the reader after it rejoins a live-edge session at the edge.
+        // The seam join is one-off: the reader after it rejoins a live-edge session at the edge, but
+        // never before the seam (the seam reader delivered nothing), which would replay what played.
         let next = try #require(fresh.makeFreshMainReader())
         defer { next.close() }
-        #expect(next.joinPoint == .liveEdge)
+        #expect(next.joinPoint == .liveEdgeAfter(41))
     }
 
     @Test("an init section after the first that fails ends the stream at its segment, not the session")
