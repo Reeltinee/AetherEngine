@@ -1431,6 +1431,12 @@ final class AudioBridge: @unchecked Sendable {
                 return results
             }
             keptSilenceEndPts = nil
+            // A packet across the silence's end: only its part after it is sound the silence did not cover.
+            if packetPts < end, encoderTimeBase.den > 0 {
+                let seconds = Double(end &- packetPts) * av_q2d(srcTimeBase)
+                pendingDropSamples += Int64((seconds * Double(encoderTimeBase.den)
+                                             / Double(max(encoderTimeBase.num, 1))).rounded())
+            }
         }
 
         guard let sf = borrowScratchSrcFrame() else { return results }
