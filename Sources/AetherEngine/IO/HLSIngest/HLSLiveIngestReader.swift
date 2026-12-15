@@ -582,6 +582,10 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
             // had not delivered: the edge's join coverage reaches back over segments already played,
             // and a reopen used to hand them to the viewer again (a 5-8 s backward jump per reopen).
             fresh.setJoinPoint(.liveEdgeAfter(resume))
+        } else if case .sequence(let seamStart) = ownPoint {
+            // A seam reader of an edge session that died before its first segment: the edge again,
+            // but not before the seam, which would replay what played before it.
+            fresh.setJoinPoint(.liveEdgeAfter(seamStart))
         } else {
             // Nothing delivered (a reopen whose reader died before its first segment): keep its floor.
             fresh.setJoinPoint(ownPoint)
