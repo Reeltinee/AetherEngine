@@ -73,6 +73,23 @@ final class SSAIAudioRebaseTests: XCTestCase {
         XCTAssertEqual(audioOutput(srcDts: audioBoundary, shift: shift), videoSeamOut + 1080)
     }
 
+    func testQuietStartOnSharedClockKeepsTheMissingAudioInterval() {
+        let tb = AVRational(num: 1, den: 90_000)
+        func firstSound(latestPicture: Int64?) -> Int64 {
+            let shift = HLSSegmentProducer.seamDerivedAudioShift(
+                audioBoundarySrcDts: 240_297, seamOutAudioTb: 900_900,
+                videoBoundarySrcAudioTb: 126_000, timeBase: tb,
+                latestPictureAudioTb: latestPicture)
+            return audioOutput(srcDts: 240_297, shift: shift)
+        }
+        // The first real sound arrives 1.270 s into the new epoch, beside
+        // the picture at 1.201 s. Preserve the gap instead of erasing it.
+        XCTAssertEqual(firstSound(latestPicture: 234_108), 900_900 + 114_297)
+        XCTAssertEqual(firstSound(latestPicture: 126_000), 900_900)
+        XCTAssertEqual(firstSound(latestPicture: nil), 900_900)
+        XCTAssertEqual(firstSound(latestPicture: .min), 900_900)
+    }
+
     // An amux creative's audio is a whole clock away from its video, so it still lands on the seam.
     func testAmuxStillSnapsWithTheVideoBoundaryKnown() {
         let tb = AVRational(num: 1, den: 90000)

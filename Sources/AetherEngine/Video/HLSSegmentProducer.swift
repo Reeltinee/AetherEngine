@@ -389,14 +389,23 @@ final class HLSSegmentProducer: @unchecked Sendable {
         audioBoundarySrcDts: Int64,
         seamOutAudioTb: Int64,
         videoBoundarySrcAudioTb: Int64? = nil,
-        timeBase: AVRational? = nil
+        timeBase: AVRational? = nil,
+        latestPictureAudioTb: Int64? = nil
     ) -> Int64 {
         let snapped = SourceTimestampBounds.difference(audioBoundarySrcDts, seamOutAudioTb)
         guard let videoBoundary = videoBoundarySrcAudioTb, videoBoundary != Int64.min,
               let tb = timeBase, tb.num > 0, tb.den > 0 else { return snapped }
         let spacing = SourceTimestampBounds.difference(audioBoundarySrcDts, videoBoundary)
         let spacingSeconds = Double(spacing) * Double(tb.num) / Double(tb.den)
-        guard abs(spacingSeconds) <= seamSpacingKeptSeconds else { return snapped }
+        if abs(spacingSeconds) > seamSpacingKeptSeconds {
+            // A quiet opening can put the first sound well past the seam.
+            // Keep the gap only when that packet is beside the picture
+            // being read now on the same input. An independent clock, or
+            // a packet arriving ahead of its picture, gets the old repair.
+            guard spacingSeconds > 0, let picture = latestPictureAudioTb, picture != Int64.min else { return snapped }
+            let lead = SourceTimestampBounds.difference(audioBoundarySrcDts, picture)
+            guard abs(Double(lead) * Double(tb.num) / Double(tb.den)) <= 0.15 else { return snapped }
+        }
         return SourceTimestampBounds.difference(videoBoundary, seamOutAudioTb)
     }
 
@@ -4576,7 +4585,10 @@ final class HLSSegmentProducer: @unchecked Sendable {
                                 audioBoundarySrcDts: packet.pointee.dts,
                                 seamOutAudioTb: p.seamOutAudioTb,
                                 videoBoundarySrcAudioTb: p.videoBoundarySrcAudioTb,
-                                timeBase: tb
+                                timeBase: tb,
+                                latestPictureAudioTb: isLive && sideAudioDemuxer == nil
+                                    && lastVideoSourceDts != Int64.min && sourceVideoTbSeconds > 0 && tb.num > 0 && tb.den > 0
+                                    ? av_rescale_q(lastVideoSourceDts, sourceVideoTimeBase, tb) : nil
                             )
                             if let bridge = audio.bridge {
                                 // Bridge: free-running encoder restamps continuously; jump its timeline by the residual gap.
