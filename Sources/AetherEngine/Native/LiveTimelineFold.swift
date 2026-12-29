@@ -44,6 +44,7 @@ struct LiveTimelineFold: Sendable {
         let adopted: Bool
         /// A short fold was undone because the gap was loss in `stream` alone. The decoders saw no jump here.
         var takenBack = false
+        var correctedOther = false
         var deltaSeconds: Double { rawSeconds - previousSeconds }
 
         /// Whether the decoders are flushed at this seam, given the time of the last damaged video packet
@@ -118,6 +119,8 @@ struct LiveTimelineFold: Sendable {
         private var earlierInterval = 0.0
         var offset = 0.0
         var short: ShortFold?
+        // The previous clock and both sides of the most recent long jump.
+        var lastJump: (offset: Double, left: Double, landed: Double)?
         /// The usual distance between two packets: a gap is in `interval` once, so the smaller of the last two.
         var spacing: Double { earlierInterval > 0 ? min(earlierInterval, interval) : interval }
         mutating func note(interval delta: Double) {
@@ -155,6 +158,7 @@ struct LiveTimelineFold: Sendable {
             + "delta=\(String(format: "%.2f", seam.deltaSeconds))s -> "
             + "offset=\(String(format: "%.2f", seam.offsetSeconds))s"
             + (seam.adopted ? " (adopted from the other stream)" : "")
+            + (seam.correctedOther ? " (the other stream, which stopped earlier, takes this offset)" : "")
             + " (timeline held continuous)"
             + (number == loggedSeamCap ? " [further seams unlogged]" : "")
     }
@@ -256,11 +260,26 @@ struct LiveTimelineFold: Sendable {
         // begin seconds after it. Only a dense stream is read that way, a still picture's newest time is old.
         let sameClock = other.interval > 0 && other.spacing < Self.denseIntervalSeconds
             && abs(rawSeconds - other.previousRaw) < Self.sharedClockSeconds
-        let adopted = !other.previousRaw.isNaN
+        var adopted = !other.previousRaw.isNaN
             && (abs(estimate - other.offset) < Self.adoptToleranceSeconds || sameClock)
+        // The first stream back can have stopped early. Its estimate would skip the final
+        // pictures preceding the outage. Only revise it when both dense streams left the
+        // same clock and have just landed together. Keep single-stream and short folds intact.
+        var correctedOther = false
+        if sameClock, track.interval > 0, track.spacing < Self.denseIntervalSeconds,
+           let jump = other.lastJump, other.short == nil,
+           abs(track.offset - jump.offset) < Self.adoptToleranceSeconds,
+           abs(rawSeconds - jump.landed) < Self.sharedClockSeconds,
+           track.previousRaw - jump.left >= Self.adoptToleranceSeconds,
+           abs(estimate - other.offset) >= Self.adoptToleranceSeconds {
+            other.offset = estimate
+            adopted = false
+            correctedOther = true
+        }
+        track.lastJump = (track.offset, track.previousRaw, rawSeconds)
         track.offset = adopted ? other.offset : estimate
         return Seam(stream: stream, previousSeconds: track.previousRaw, rawSeconds: rawSeconds,
-                    offsetSeconds: track.offset, adopted: adopted)
+                    offsetSeconds: track.offset, adopted: adopted, correctedOther: correctedOther)
     }
 
     /// The offset that would keep `track` continuous across a step to `rawSeconds`.

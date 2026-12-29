@@ -381,6 +381,37 @@ struct LiveTimelineFoldTests {
         return fold
     }
 
+    @Test("sound that stopped before the picture at a seam rejoins the picture's epoch, not its own estimate",
+          arguments: [(12.0, false), (-335.0, false), (12.0, true), (-335.0, true)])
+    func soundStoppingEarlyKeepsSync(jump: Double, soundFirst: Bool) {
+        // Sound stops 2 s before the picture, then
+        // both come back on a clock that jumped (a gap with the clock running on, or a rewind).
+        let base = 1000.0
+        var packets: [Packet] = []
+        var t = 0.0
+        while t < 14 { packets.append(Packet(stream: .video, raw: base + t)); t += 1.0 / 30 }
+        t = 0
+        while t < 12 { packets.append(Packet(stream: .audio, raw: base + t)); t += 0.032 }
+        packets.sort { $0.raw < $1.raw }
+        // Both streams resume where the picture's clock jumped to.
+        let resume = base + 14 + jump
+        var after: [Packet] = []
+        t = 0
+        while t < 6 {
+            // Either stream can cross first: the sound's estimate is the wrong one either way.
+            let pair = [Packet(stream: .video, raw: resume + t), Packet(stream: .audio, raw: resume + t)]
+            after += soundFirst ? pair.reversed() : pair
+            t += 1.0 / 30
+        }
+        var fold = LiveTimelineFold()
+        for packet in packets { fold.observe(packet.stream, rawSeconds: packet.raw) }
+        let before = fold.offsetSeconds(for: .video)
+        for packet in after { fold.observe(packet.stream, rawSeconds: packet.raw) }
+        #expect(abs(fold.offsetSeconds(for: .video) - fold.offsetSeconds(for: .audio)) < 0.001)
+        // The picture ran to the seam, so its own continuity holds: one frame's spacing past 14 s.
+        #expect(abs(fold.offsetSeconds(for: .video) - (before + jump)) < 0.05)
+    }
+
     @Test("sound that ends before its picture at a clock restart lands on the picture's offset",
           arguments: [0.0, 0.87, 0.99, 1.01, 1.07, 2.5])
     func soundEndsBeforeThePictureAtARestart(early: Double) {
