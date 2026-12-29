@@ -195,7 +195,7 @@ struct HLSLiveIngestSessionConfigTests {
         }
         let origin = try #require(LoopbackHLSOrigin(segments: segments, livePlaylist: playlist))
         defer { origin.stop() }
-        let reader = HLSLiveIngestReader.$deadlinesForTesting.withValue(.init(stalledRefreshes: 1)) {
+        let reader = HLSLiveIngestReader.$deadlinesForTesting.withValue(.init(stalledRefreshes: 1, stalledSeconds: 0)) {
             HLSLiveIngestReader(playlistURL: origin.url("/live.m3u8"))
         }
         defer { reader.close() }
@@ -517,6 +517,9 @@ struct HLSLiveIngestSessionConfigTests {
         #expect(!retainedReader.isTransportInvalidated)
         let reopenedReader = try #require(retainedReader.makeFreshMainReader())
         defer { reopenedReader.invalidateTransport() }
+        // This checks the transport across a reopen, which reads the one listed segment again: a reopen
+        // resumes after what was delivered (liveEdgeAfter), so it is pointed back at the plain edge.
+        reopenedReader.setJoinPoint(.liveEdge)
         #expect(reopenedReader.session === retainedReader.session)
         let reopenedDrained = try await Self.drain(reopenedReader, expectedBytes: seg0.count)
         #expect(reopenedDrained == seg0)
