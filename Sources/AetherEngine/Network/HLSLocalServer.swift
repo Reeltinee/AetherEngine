@@ -767,6 +767,9 @@ final class HLSLocalServer: @unchecked Sendable {
 
     private let unauthenticatedHeadDeadline: TimeInterval
 
+    /// The served-bytes copy for harnesses (`AETHER_SERVED_DUMP`); nil in a shipping host.
+    private let servedDump = ServedMediaDump.make()
+
     /// Allows `origin` on the relay and returns the address standing in for it, for a player
     /// pointed at the relay rather than at a provider's playlists. Grants no credentials: that is
     /// the caller's decision, for a URL the host handed over (audit NET-109). Nil before `start()`
@@ -1612,6 +1615,7 @@ final class HLSLocalServer: @unchecked Sendable {
             let response = buildMediaPlaylist(generation: route.generation,
                                               placesItem: route.path != "/audio.m3u8")
             let body = response.text
+            servedDump?.mediaPlaylist(body)
             stateLock.lock()
             let firstTime = !loggedMediaPlaylist
             if firstTime { loggedMediaPlaylist = true }
@@ -1746,6 +1750,7 @@ final class HLSLocalServer: @unchecked Sendable {
                     // a placement composed from it can tell "not delivered yet" from "never arriving".
                     func delivered(_ ok: Bool) -> Bool {
                         provider?.didServeMediaSegment(index: index, delivered: ok)
+                        if ok { servedDump?.segment(index: index, provider: provider) }
                         return ok
                     }
                     func refused(_ responseWritten: Bool) -> Bool {
