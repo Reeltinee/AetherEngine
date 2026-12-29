@@ -8,7 +8,8 @@ import Foundation
 /// - **Out of step:** sound is still being written, but more than `divergenceSeconds` away from the
 ///   picture, for `divergenceHoldSeconds` on end. A seam that rebased the two streams apart is the usual
 ///   cause. A source's own interleave stays well inside the limit, and a sound outage is not counted
-///   (no sound is being written during it).
+///   (no sound is being written during it). A smaller shift can also qualify when
+///   the input timestamps agree and the producer moved the tracks apart.
 /// - **Starved:** sound had been written, and then none for `starvationSeconds` of picture. The
 ///   audio-follow and codec-change paths act within a second or two, so this is a source whose sound
 ///   went where the producer cannot follow it.
@@ -42,12 +43,17 @@ struct LiveAVWatchdog: Sendable, Equatable {
     private var audioWrittenAtVideo: Double?
     private var lastVideo: Double?
     private var outOfStepSince: Double?
+    /// How far the producer moved the sound relative to the picture. Only
+    /// available for copied audio from the same input as the picture.
+    private var copyShift: Double?
+    private var shiftedSince: Double?
     /// The producer keeps the picture playing over the silence (its silence keeper), so starvation is no
     /// verdict until sound has been written again.
     private var starvationAccepted = false
 
-    mutating func noteAudio(outputSeconds: Double) {
+    mutating func noteAudio(outputSeconds: Double, copyShift: Double? = nil) {
         guard outputSeconds.isFinite else { return }
+        self.copyShift = copyShift
         lastAudioEnd = outputSeconds
         hadSound = true
         starvationAccepted = false
@@ -67,9 +73,22 @@ struct LiveAVWatchdog: Sendable, Equatable {
         guard let audio = lastAudioEnd else { return nil }
         guard silentFor < Self.flowingWindowSeconds else {
             outOfStepSince = nil
+            shiftedSince = nil
             return nil
         }
         let offset = audio - video
+        // When the sound starts late after a clock reset, snapping it to
+        // the boundary can erase real silence. Require both the shift and
+        // its effect for the entire hold. Subtracting the shift recovers
+        // the source spacing. Interleave alone has no shift, while mapping
+        // two independent clocks together leaves no output divergence.
+        if let shift = copyShift, abs(shift) >= 0.5, abs(offset - shift) <= 0.15 {
+            let since = shiftedSince ?? video
+            shiftedSince = since
+            if video - since >= Self.divergenceHoldSeconds { return .outOfStep(seconds: offset) }
+        } else {
+            shiftedSince = nil
+        }
         guard abs(offset) > Self.divergenceSeconds else {
             outOfStepSince = nil
             return nil
@@ -94,6 +113,8 @@ struct LiveAVWatchdog: Sendable, Equatable {
     /// sound that never comes back after the seam still counts as starved.
     mutating func reset() {
         outOfStepSince = nil
+        shiftedSince = nil
+        copyShift = nil
         lastAudioEnd = nil
         audioWrittenAtVideo = nil
     }

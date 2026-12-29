@@ -6368,7 +6368,17 @@ final class HLSSegmentProducer: @unchecked Sendable {
         let corrupt = (packet.pointee.flags & AV_PKT_FLAG_CORRUPT) != 0
         let wroteAudio = muxer.writePacket(packet).rc >= 0
         if wroteAudio, dts != Int64.min { audioCadence?.noteWritten(dts: dts) }
-        if wroteAudio, dts != Int64.min { avWatchdog?.noteAudio(outputSeconds: Double(dts) * av_q2d(muxer.muxerAudioTimeBase)) }
+        if wroteAudio, dts != Int64.min, avWatchdog != nil {
+            // Both tracks subtract their shifts. Compare in seconds, before
+            // the muxer's user-selected audio delay. A separate audio input
+            // has its own clock and cannot corroborate a shift.
+            var copyShift: Double?
+            if sideAudioDemuxer == nil, audioShiftPts != Int64.min, videoShiftPts != Int64.min,
+               sourceVideoTbSeconds > 0, audioSourceTbSeconds > 0 {
+                copyShift = Double(videoShiftPts) * sourceVideoTbSeconds - Double(audioShiftPts) * audioSourceTbSeconds
+            }
+            avWatchdog?.noteAudio(outputSeconds: Double(dts) * av_q2d(muxer.muxerAudioTimeBase), copyShift: copyShift)
+        }
         if wroteAudio, let prime {
             audioMoovPrimeFrame = prime
             noteMuxedAudioLayout(prime, corrupt: corrupt)
