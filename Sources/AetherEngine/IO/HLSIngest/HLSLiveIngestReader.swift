@@ -154,9 +154,10 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
     /// AE#1090: media sequence of the first segment not yet delivered to the FIFO, so a reopen of a
     /// session behind the edge resumes there instead of jumping to live.
     private var _nextUndeliveredSequence: Int?
-    /// Set on the session's first reader at its first reopen and handed to each reader vended after
-    /// it (`makeFreshMainReader`). Guarded by `startLock`.
-    private var _lineage: ReopenLineage?
+    /// The factory's first reader owns the lineage. The lineage retains its latest reader
+    /// and last successful delivery, so those readers can only borrow it. Guarded by startLock.
+    private var _ownedLineage: ReopenLineage?
+    private weak var _borrowedLineage: ReopenLineage?
     /// The Retry-After of the last refused playlist request, taken by the refresh loop as it waits.
     private var _playlistRetryAfter: TimeInterval?
     /// The budget the last failed playlist refresh ran under. Tests read it instead of timing the
@@ -524,9 +525,9 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
         // here. The reader the last reopen vended is the one whose delivery position counts: resuming
         // from the first reader's would go back to where that one stopped, minutes ago.
         let lineage = startLock.withLock { () -> ReopenLineage in
-            if let existing = _lineage { return existing }
+            if let existing = _ownedLineage ?? _borrowedLineage { return existing }
             let made = ReopenLineage()
-            _lineage = made
+            _ownedLineage = made
             return made
         }
         return lineage.vend(from: self)
@@ -548,7 +549,7 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
             if let latest, latest.hasReopenPosition { anchor = latest }
             let source = anchor ?? first
             guard let fresh = source.makeFreshReaderFromOwnState() else { return nil }
-            fresh.startLock.withLock { fresh._lineage = self }
+            fresh.startLock.withLock { fresh._borrowedLineage = self }
             latest = fresh
             return fresh
         }
