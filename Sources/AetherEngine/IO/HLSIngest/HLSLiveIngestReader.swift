@@ -1797,13 +1797,21 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
         }
     }
 
-    /// Initial playlist fetch at startup: retries local `OriginRequestBudget` slot contention within
-    /// `refreshRetryBudget` so a previous session unwinding or a single-slot companion overlap does not
-    /// kill the new tune on its first admission wait, while keeping HTTP/parse failures fail-fast.
+    /// Some live origins answer 503 while the first segment is being made. Only wait for an
+    /// explicit, short Retry-After. A dead channel must still hand off to the host promptly.
+    static func initialPlaylistDelay(status: Int, retryAfter: TimeInterval?, remaining: TimeInterval) -> TimeInterval? {
+        guard status == 503, let retryAfter, retryAfter.isFinite, retryAfter >= 0 else { return nil }
+        let delay = max(refusedRefreshRetryInterval, retryAfter)
+        return delay <= remaining ? delay : nil
+    }
+
+    /// Keep local admission contention separate from a temporary refusal by the origin.
     private func fetchInitialPlaylist(_ url: URL) async throws -> (HLSPlaylist, URL) {
         var contention = AdmissionRetry(retryBudget: transport.deadlines.admissionRetry)
+        let started = ProcessInfo.processInfo.systemUptime
         while true {
             try Task.checkCancellation()
+            startLock.withLock { _playlistRetryAfter = nil }
             do {
                 return try await fetchPlaylist(
                     url, allowLeafOvercommit: contention.allowLeafOvercommit, position: contention.position)
@@ -1813,6 +1821,14 @@ public final class HLSLiveIngestReader: IOReader, LiveIngestSourceInfo, Fragment
                 case .after(let delay): try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
                 case .giveUp: throw URLError(.timedOut)
                 }
+            } catch let error as HLSIngestError {
+                let elapsed = ProcessInfo.processInfo.systemUptime - started
+                guard case .playlistUnreachable(let status) = error,
+                      let delay = Self.initialPlaylistDelay(
+                        status: status, retryAfter: startLock.withLock { _playlistRetryAfter },
+                        remaining: 4.5 - elapsed) else { throw error }
+                contention.reset()
+                try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             }
         }
     }

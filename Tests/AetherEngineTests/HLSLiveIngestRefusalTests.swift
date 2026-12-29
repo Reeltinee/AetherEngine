@@ -154,6 +154,40 @@ struct HLSLiveIngestRefusalTests {
 
     // MARK: - Tests
 
+    @Test("a live playlist being prepared can ask for a brief wait on the same tune")
+    func busyAtJoin() async throws {
+        let origin = try #require(ScriptedOrigin { path, index in
+            if path == "/media.m3u8" {
+                if index < 2 { return .init(status: 503, headers: ["Retry-After": "1"]) }
+                return .init(status: 200, body: Self.playlist(count: 8, endList: true))
+            }
+            if let segment = Self.segmentIndex(path) { return .init(status: 200, body: Self.segment(segment)) }
+            return .init(status: 404)
+        })
+        defer { origin.stop() }
+        let reader = HLSLiveIngestReader(playlistURL: origin.url("/media.m3u8"))
+        defer { reader.close() }
+        #expect(reader.resolveSegmentFormatHint() == "mpegts")
+        #expect(origin.requestCount("/media.m3u8") == 3)
+        #expect(reader.terminalError == nil)
+    }
+
+    @Test("only a temporary 503 with a short delay extends a live tune")
+    func initialRefusalLimits() {
+        func delay(_ status: Int, _ after: Double?, _ remaining: Double = 4.5) -> Double? {
+            HLSLiveIngestReader.initialPlaylistDelay(status: status, retryAfter: after, remaining: remaining)
+        }
+        #expect(delay(503, 0) == 1)
+        #expect(delay(503, 2) == 2)
+        #expect(delay(503, 1, 0.5) == nil)
+        #expect(delay(503, 5) == nil)
+        #expect(delay(503, nil) == nil)
+        #expect(delay(503, .nan) == nil)
+        #expect(delay(503, -1) == nil)
+        #expect(delay(404, 1) == nil)
+        #expect(delay(429, 1) == nil)
+    }
+
     @Test("a refused refresh is asked again until it is served, and arms no pacer")
     func refusedRefreshRetriesSteadily() async throws {
         // The join reads seg0..7 and takes seg1..7; the next four refreshes are refused with 509, as
