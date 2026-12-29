@@ -1538,8 +1538,12 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// time stamps to negative values"). That is an ordinary live join, not an early-opening gate,
     /// and the clamp is what keeps the two apart.
     static func pinnedFirstTfdtPts(
-        actualFirstDts: Int64, desiredTfdtPts: Int64, planAnchorPts: Int64
+        actualFirstDts: Int64, desiredTfdtPts: Int64, planAnchorPts: Int64, live: Bool = false
     ) -> Int64 {
+        // A reopened live source can have an unrelated clock. Unlike a seek that landed
+        // early, it has no earlier pictures to overlap. Continue at the last served end
+        // even when the source restarted near zero, or the tap falls behind the player.
+        if live { return max(0, desiredTfdtPts) }
         guard actualFirstDts != Int64.min else { return desiredTfdtPts }
         let actualItemPts = actualFirstDts &- planAnchorPts
         return max(0, actualItemPts < desiredTfdtPts ? actualItemPts : desiredTfdtPts)
@@ -5593,7 +5597,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
                         let pinnedTfdtPts = Self.pinnedFirstTfdtPts(
                             actualFirstDts: firstActualVideoDts,
                             desiredTfdtPts: desiredFirstVideoTfdtPts,
-                            planAnchorPts: planAnchorVideoPts)
+                            planAnchorPts: planAnchorVideoPts, live: isLive)
                         videoShiftPts = SourceTimestampBounds.difference(firstActualVideoDts, pinnedTfdtPts)
                         if audioWaitForVideo, let audio = audioConfig {
                             // Rescale into SOURCE audio TB (not encoder TB): FLAC bridge exposes this mismatch;

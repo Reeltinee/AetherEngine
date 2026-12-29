@@ -36,6 +36,20 @@ import Foundation
 /// across two rounds days apart, and that the defect this file pins reproduces every one of his
 /// observables exactly.
 struct Issue509LiveJoinNearPTSWrapTests {
+    @Test("a live reopen starts where the previous output ended on any new source clock")
+    func continuationAfterClockRestart() {
+        let end: Int64 = 62 * 90_000
+        for first: Int64 in [-90_000, 0, 4 * 90_000, 600 * 90_000] {
+            let start = HLSSegmentProducer.pinnedFirstTfdtPts(
+                actualFirstDts: first, desiredTfdtPts: end, planAnchorPts: 0, live: true)
+            #expect(start == end)
+        }
+        // A movie seek that opens early still keeps its pre-roll.
+        let early = HLSSegmentProducer.pinnedFirstTfdtPts(
+            actualFirstDts: 4 * 90_000, desiredTfdtPts: end, planAnchorPts: 0)
+        #expect(early == 4 * 90_000)
+    }
+
 
     /// The reporting geometry, in the 90 kHz time base an MPEG-TS demuxes at.
     private static let wrapTicks: Int64 = 1 << 33               // 95443.717 s

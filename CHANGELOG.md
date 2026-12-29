@@ -14,6 +14,8 @@ The next release is a major (8.0.0), because an app that lists FFmpegBuild itsel
 
 ### Live playback in this fork
 
+- Keep the served timeline continuous after a live reopen onto an earlier source clock.
+
 - Release the latest reader and its buffered data when a reopened tune ends.
 - Reopen at the delivered HLS edge and tolerate short playlist stalls. Allow a fresh software join for engine-owned live HLS.
 - Keep native sound aligned through codec switches, holes and clock resets. Carry the applied bridge correction into the next splice and keep replay history across small repairs.
