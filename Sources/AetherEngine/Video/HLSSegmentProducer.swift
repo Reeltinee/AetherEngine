@@ -409,6 +409,21 @@ final class HLSSegmentProducer: @unchecked Sendable {
         return SourceTimestampBounds.difference(videoBoundary, seamOutAudioTb)
     }
 
+    /// If sound crossed first, comparing the two *first* packets can
+    /// invent a delay. Leave the running sound alone only if its current
+    /// input and its independently chosen shift both agree with picture.
+    static func audioAlreadyAligned(
+        first: Int64, latest: Int64, shift: Int64, picture: Int64, continuation: Int64, timeBase: AVRational
+    ) -> Bool {
+        guard timeBase.den > 0, timeBase.num > 0, shift != Int64.min, latest != Int64.min,
+              first != Int64.min, picture != Int64.min, continuation != Int64.min else { return false }
+        let tick = Double(timeBase.num) / Double(timeBase.den)
+        guard Double(SourceTimestampBounds.difference(picture, first)) * tick > seamSpacingKeptSeconds,
+              abs(Double(SourceTimestampBounds.difference(latest, picture)) * tick) <= 0.15 else { return false }
+        let pictureShift = SourceTimestampBounds.difference(picture, continuation)
+        return abs(Double(SourceTimestampBounds.difference(shift, pictureShift)) * tick) <= 0.045
+    }
+
     /// The farthest apart (seconds, on the source clock) a seam's audio and video boundaries can be
     /// and still count as one clock that jumped. An amux creative's audio sits a whole clock away.
     static let seamSpacingKeptSeconds = 1.0
@@ -4521,9 +4536,16 @@ final class HLSSegmentProducer: @unchecked Sendable {
                             )
                             if let prior = lastIndependentAudioRebase,
                                Date().timeIntervalSince(prior.at) < Self.rebasePairingWindowSeconds {
-                                // Audio crossed first; re-derive shift from recorded boundary srcDts at next audio packet.
-                                pendingAudioShiftOverride = (seamOutAudioTb, prior.boundarySrcDts,
-                                                             videoBoundarySrcAudioTb, Date())
+                                if isLive, sideAudioDemuxer == nil, Self.audioAlreadyAligned(
+                                    first: prior.boundarySrcDts, latest: lastAudioSourceDts, shift: audioShiftPts,
+                                    picture: videoBoundarySrcAudioTb, continuation: seamOutAudioTb,
+                                    timeBase: audio.sourceTimeBase
+                                ) {
+                                    pendingAudioShiftOverride = nil
+                                } else {
+                                    pendingAudioShiftOverride = (seamOutAudioTb, prior.boundarySrcDts,
+                                                                 videoBoundarySrcAudioTb, Date())
+                                }
                                 lastIndependentAudioRebase = nil
                             } else {
                                 pendingAudioInheritSeamOut = (seamOutAudioTb, videoBoundarySrcAudioTb, Date())

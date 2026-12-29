@@ -90,6 +90,24 @@ final class SSAIAudioRebaseTests: XCTestCase {
         XCTAssertEqual(firstSound(latestPicture: .min), 900_900)
     }
 
+    func testEarlierSoundDoesNotGetDelayedAgainWhenThePictureCatchesUp() {
+        let tb = AVRational(num: 1, den: 90_000)
+        let picture: Int64 = 4_050_000, continuation: Int64 = 900_900
+        let agreed = picture - continuation
+        func aligned(_ latest: Int64, _ shift: Int64) -> Bool {
+            HLSSegmentProducer.audioAlreadyAligned(
+                first: 3_935_817, latest: latest, shift: shift,
+                picture: picture, continuation: continuation, timeBase: tb)
+        }
+        // The two boundaries differ by 1.269 s but the current packets are
+        // only 33 ms apart. Both the input and the output must agree.
+        XCTAssertTrue(aligned(4_052_937, agreed))
+        XCTAssertTrue(aligned(4_052_937, agreed + 1_920))
+        XCTAssertFalse(aligned(3_935_817, agreed))
+        XCTAssertFalse(aligned(4_052_937, agreed - 114_183))
+        XCTAssertFalse(aligned(.min, agreed))
+    }
+
     // An amux creative's audio is a whole clock away from its video, so it still lands on the seam.
     func testAmuxStillSnapsWithTheVideoBoundaryKnown() {
         let tb = AVRational(num: 1, den: 90000)
