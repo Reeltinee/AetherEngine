@@ -49,6 +49,17 @@ final class LiveDiscontinuityTests: XCTestCase {
         XCTAssertFalse(HLSSegmentProducer.isTimelineDiscontinuity(jumpTicks: -900_000, tickSeconds: 0))
     }
 
+    func testOverlapOnAudioStreamChangeEndsAtTheReplayThreshold() {
+        func overlaps(_ early: Int64) -> Bool {
+            HLSSegmentProducer.isBridgedOverlap(earlyTicks: early, durationTicks: 1_024, tickSeconds: 1.0 / 48_000)
+        }
+        XCTAssertFalse(overlaps(-48_000))
+        XCTAssertFalse(overlaps(512))
+        XCTAssertTrue(overlaps(513))
+        XCTAssertTrue(overlaps(48_000))
+        XCTAssertFalse(overlaps(72_000))
+    }
+
     /// A short step back rebases but leaves the replay guard the history the other track may need.
     func testAShortStepBackKeepsTheReplayHistory() {
         let tick = 1.0 / 90_000

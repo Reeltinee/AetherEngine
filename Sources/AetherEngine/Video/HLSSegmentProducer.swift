@@ -370,6 +370,13 @@ final class HLSSegmentProducer: @unchecked Sendable {
         return jumpTicks >= Int64(discontinuityThresholdSeconds / tickSeconds)
     }
 
+    /// After changing audio streams, already played packets are discarded by the bridge overlap gate.
+    /// Do not rebase onto them first. A clock step on the picture still takes precedence.
+    static func isBridgedOverlap(earlyTicks: Int64, durationTicks: Int64, tickSeconds: Double) -> Bool {
+        tickSeconds > 0 && earlyTicks > durationTicks / 2
+            && Double(earlyTicks) * tickSeconds < discontinuityBackwardThresholdSeconds
+    }
+
     /// Whether a seam clears the replay guard's history. A step back shorter than the guard's own trigger
     /// keeps it: the other track may yet step back far enough to show a replay, and needs the history to.
     static func seamResetsReplayHistory(jumpTicks: Int64, tickSeconds: Double) -> Bool {
@@ -5164,8 +5171,12 @@ final class HLSSegmentProducer: @unchecked Sendable {
                             outputSeconds: Double(SourceTimestampBounds.difference(packet.pointee.dts, audioShiftPts))
                                 * (tb.den > 0 ? Double(tb.num) / Double(tb.den) : 0),
                             pictureSeconds: lastWrittenVideoOutputSeconds)
-                    let crossed = Self.isTimelineDiscontinuity(
-                        jumpTicks: jumpTicks, tickSeconds: tb.den > 0 ? Double(tb.num) / Double(tb.den) : 0)
+                    let tickSeconds = tb.den > 0 ? Double(tb.num) / Double(tb.den) : 0
+                    let overlap = skipsBridgedOverlap && !audioOwesClockStep && Self.isBridgedOverlap(
+                        earlyTicks: SourceTimestampBounds.difference(
+                            SourceTimestampBounds.sum(lastAudioSourceDts, lastAudioDurationTicks), packet.pointee.dts),
+                        durationTicks: lastAudioDurationTicks, tickSeconds: tickSeconds)
+                    let crossed = !overlap && Self.isTimelineDiscontinuity(jumpTicks: jumpTicks, tickSeconds: tickSeconds)
                     // The stream that stands in behind a short step can start close to where the old one ended.
                     let owesStep = audioOwesClockStep && !crossed
                         && sharedClockAudioShift(audioDts: packet.pointee.dts, audio: audio) != nil
@@ -5380,9 +5391,10 @@ final class HLSSegmentProducer: @unchecked Sendable {
                     let end = SourceTimestampBounds.sum(lastAudioSourceDts, lastAudioDurationTicks)
                     let early = SourceTimestampBounds.difference(end, packet.pointee.dts)
                     if lastAudioSourceDts != Int64.min, let tb = audioConfig?.sourceTimeBase, tb.num > 0, tb.den > 0 {
-                        let seconds = Double(early) * Double(tb.num) / Double(tb.den)
-                        // Further back is a seam, which the rebase above has answered.
-                        if early > lastAudioDurationTicks / 2, seconds < Self.discontinuityBackwardThresholdSeconds { continue }
+                        let tickSeconds = Double(tb.num) / Double(tb.den)
+                        let seconds = Double(early) * tickSeconds
+                        if Self.isBridgedOverlap(earlyTicks: early, durationTicks: lastAudioDurationTicks,
+                                                 tickSeconds: tickSeconds) { continue }
                         // The other way round the new stream's first packets were passed over before the move. The
                         // bridge would close that hole and play all later sound early.
                         if early < -(lastAudioDurationTicks / 2) {
