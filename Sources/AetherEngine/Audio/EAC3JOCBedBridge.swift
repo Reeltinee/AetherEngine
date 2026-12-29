@@ -88,7 +88,7 @@ final class EAC3JOCBedBridge: AudioTranscodingBridge, @unchecked Sendable {
     }
 
     /// Live only, and this bridge is VOD only. A jump in the source re-anchors inside the decoder.
-    func noteTimelineJump(deltaSeconds: Double) {}
+    func noteTimelineJump(deltaSeconds: Double) -> Double { 0 }
 
     /// AE#1208: a jump forward in the source, which the decoder re-anchors past, is filled with silence
     /// here, so the packets stay back to back and the producer hears about the stretch.

@@ -78,11 +78,15 @@ struct Issue1208BridgeSourceGapTests {
     }
 
     /// Feeds every packet plus the EOF flush and returns where the output ends, in seconds.
-    private func outputEnd(_ fixture: Fixture, fillsGaps: Bool,
+    private func outputEnd(_ fixture: Fixture, fillsGaps: Bool, liveLimit: Double? = nil,
                            beforeFeed: (Int, AudioBridge) -> Void = { _, _ in }) throws -> (end: Double, filled: [AudioBridge.FilledGap]) {
         let bridge = try AudioBridge(srcCodecpar: fixture.codecpar, srcTimeBase: fixture.timeBase, mode: .surroundCompat)
         defer { bridge.close() }
-        bridge.setFillsSourceGaps(fillsGaps)
+        if let liveLimit {
+            bridge.setFillsSourceGaps(fillsGaps, upToSeconds: liveLimit)
+        } else {
+            bridge.setFillsSourceGaps(fillsGaps)
+        }
         var out: [UnsafeMutablePointer<AVPacket>] = []
         defer {
             for p in out {
@@ -114,7 +118,21 @@ struct Issue1208BridgeSourceGapTests {
         #expect(abs(gap.from - 1) < 0.03 && abs(gap.to - 2) < 0.03, "filled \(gap.from)-\(gap.to)s")
     }
 
-    @Test("Without the fill (live, which corrects through noteTimelineJump) the counter runs on")
+    @Test("Live fills a lost second (an origin 404) and leaves a seam-sized jump to noteTimelineJump")
+    func liveFillsUnderTheSeamThreshold() throws {
+        let limit = HLSSegmentProducer.liveAudioHoleLimitSeconds
+        let lost = try Fixture(seconds: 3, gapAfter: 1, gapSeconds: 1)
+        let filled = try outputEnd(lost, fillsGaps: true, liveLimit: limit)
+        #expect(filled.filled.count == 1)
+        #expect(abs(filled.end - lost.lastSourceEnd) < 0.05,
+                "output ends at \(filled.end)s, source at \(lost.lastSourceEnd)s")
+        let seam = try Fixture(seconds: 3, gapAfter: 1, gapSeconds: limit + 3)
+        let unfilled = try outputEnd(seam, fillsGaps: true, liveLimit: limit)
+        #expect(unfilled.filled.isEmpty)
+        #expect(abs(unfilled.end - (seam.lastSourceEnd - limit - 3)) < 0.05)
+    }
+
+    @Test("Without the fill the counter runs on")
     func liveKeepsTheCounter() throws {
         let fixture = try Fixture(seconds: 3, gapAfter: 1, gapSeconds: 1)
         let result = try outputEnd(fixture, fillsGaps: false)
@@ -175,5 +193,80 @@ struct Issue1208BridgeSourceGapTests {
         #expect(result.filled.count == 1)
         // The source's 1 s gap plus the 0.5 s jump, and nothing filled for the jump.
         #expect(abs(result.end - (fixture.lastSourceEnd + 0.5)) < 0.05)
+    }
+
+    @Test("Silence kept over a quiet source is not filled again when the sound comes back")
+    func keptSilenceIsNotFilledTwice() throws {
+        // The sound goes quiet for 2 s after 1 s; the keeper covered 1.5 s of it before it came back.
+        let fixture = try Fixture(seconds: 3, gapAfter: 1, gapSeconds: 2)
+        let bridge = try AudioBridge(srcCodecpar: fixture.codecpar, srcTimeBase: fixture.timeBase, mode: .surroundCompat)
+        defer { bridge.close() }
+        bridge.setFillsSourceGaps(true, upToSeconds: HLSSegmentProducer.liveAudioHoleLimitSeconds)
+        var out: [UnsafeMutablePointer<AVPacket>] = []
+        defer {
+            for p in out {
+                var pp: UnsafeMutablePointer<AVPacket>? = p
+                trackedPacketFree(&pp)
+            }
+        }
+        var kept = false
+        for p in fixture.packets {
+            if !kept, Double(p.pointee.pts) * av_q2d(fixture.timeBase) >= 2.9 {
+                out.append(contentsOf: bridge.keepUpWithSilence(seconds: 1.5))
+                kept = true
+            }
+            out.append(contentsOf: try bridge.feed(packet: p))
+            _ = bridge.takeFilledGaps()
+        }
+        out.append(contentsOf: bridge.flush())
+        let last = try #require(out.last)
+        let end = Double(last.pointee.pts + last.pointee.duration) * av_q2d(bridge.encoderTimeBase)
+        // 1.5 s kept, the other 0.5 s filled: the output still ends where the source does.
+        #expect(abs(end - fixture.lastSourceEnd) < 0.05, "output ends at \(end)s, source at \(fixture.lastSourceEnd)s")
+    }
+
+    @Test("Late sound inside kept silence is dropped, not encoded after it")
+    func lateSoundInsideKeptSilence() throws {
+        let fixture = try Fixture(seconds: 3) { _ in 0 }
+        let bridge = try AudioBridge(srcCodecpar: fixture.codecpar, srcTimeBase: fixture.timeBase, mode: .surroundCompat)
+        defer { bridge.close() }
+        bridge.setFillsSourceGaps(true, upToSeconds: HLSSegmentProducer.liveAudioHoleLimitSeconds)
+        var out: [UnsafeMutablePointer<AVPacket>] = []
+        defer {
+            for p in out {
+                var pp: UnsafeMutablePointer<AVPacket>? = p
+                trackedPacketFree(&pp)
+            }
+        }
+        var kept = false
+        for p in fixture.packets {
+            if !kept, Double(p.pointee.pts) * av_q2d(fixture.timeBase) >= 1 {
+                // The picture ran on and the keeper covered 1-2 s; then the sound for it arrives after all.
+                out.append(contentsOf: bridge.keepUpWithSilence(seconds: 1))
+                kept = true
+            }
+            out.append(contentsOf: try bridge.feed(packet: p))
+        }
+        out.append(contentsOf: bridge.flush())
+        let last = try #require(out.last)
+        let end = Double(last.pointee.pts + last.pointee.duration) * av_q2d(bridge.encoderTimeBase)
+        #expect(abs(end - fixture.lastSourceEnd) < 0.05, "output ends at \(end)s, source at \(fixture.lastSourceEnd)s")
+    }
+
+    @Test("On live a forward seam residual re-anchors the channel bridge instead of jumping or filling")
+    func liveForwardResidualReanchors() {
+        #expect(HLSSegmentProducer.bridgeReanchorsOnJump(live: true, channelBridge: true, deltaSeconds: 1))
+        #expect(HLSSegmentProducer.bridgeReanchorsOnJump(live: true, channelBridge: true, deltaSeconds: 30))
+        #expect(!HLSSegmentProducer.bridgeReanchorsOnJump(live: true, channelBridge: true, deltaSeconds: 0.1))
+        #expect(!HLSSegmentProducer.bridgeReanchorsOnJump(live: true, channelBridge: true, deltaSeconds: -1))
+        #expect(!HLSSegmentProducer.bridgeReanchorsOnJump(live: false, channelBridge: true, deltaSeconds: 1))
+        #expect(!HLSSegmentProducer.bridgeReanchorsOnJump(live: true, channelBridge: false, deltaSeconds: 1))
+    }
+
+    @Test("Sound back from an outage near the picture's time is on the running clock")
+    func returnsOnRunningClock() {
+        #expect(HLSSegmentProducer.audioReturnsOnRunningClock(outputSeconds: 40.5, pictureSeconds: 41))
+        #expect(!HLSSegmentProducer.audioReturnsOnRunningClock(outputSeconds: 28, pictureSeconds: 41))
+        #expect(!HLSSegmentProducer.audioReturnsOnRunningClock(outputSeconds: 40, pictureSeconds: .nan))
     }
 }

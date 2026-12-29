@@ -88,9 +88,12 @@ extension HLSVideoEngine {
         switch reason {
         case .segmentStall, .decryptionRefused, .audioStreamLost:
             return true
-        case .sourceReplay, .eof, .readError, .keyframeStarvation:
+        case .sourceReplay, .eof, .readError, .keyframeStarvation, .avOutOfStep:
+            // avOutOfStep: a starved verdict reopens like a read error; an out-of-step one never gets here
+            // (its arm rebuilds in place and returns first).
             return !sourceReopenable
-        case .stopRequested, .muxerFailed, .backpressureWedge, .needsAudioSampleEntryPrime, .videoConfigurationChanged:
+        case .stopRequested, .muxerFailed, .backpressureWedge, .needsAudioSampleEntryPrime, .videoConfigurationChanged,
+             .audioFormatChanged:
             // muxerFailed / needsAudioSampleEntryPrime: handleLiveMuxerFailure and the AE#222 arm rebuild
             // the producer into the SAME provider, so an eager halt here would 503 the very provider the
             // rebuild is about to serve; both arms halt themselves once their budget is exhausted.
@@ -288,6 +291,13 @@ extension HLSVideoEngine {
             handleAudioSampleEntryPrimeNeeded(prod)
             return
         }
+        if case .audioFormatChanged(let format, let streamIndex) = reason {
+            handleLiveAudioFormatChange(prod, format: format, streamIndex: streamIndex)
+            return
+        }
+        if case .avOutOfStep(let verdict) = reason, !handleLiveAVWatchdogVerdict(prod, verdict) {
+            return
+        }
         // #99 failure mode B: a muxer death (e.g. first cut before any bridged audio packet, so
         // mov_write_moov cannot build the dec3 box) previously had NO recovery arm; the session sat
         // starved forever. VOD: bounded revive through the normal restart path, which rebuilds the muxer
@@ -417,7 +427,7 @@ extension HLSVideoEngine {
         }
         switch reason {
         case .stopRequested, .muxerFailed, .backpressureWedge, .needsAudioSampleEntryPrime, .videoConfigurationChanged,
-             .decryptionRefused:
+             .decryptionRefused, .audioFormatChanged:
             // muxerFailed, needsAudioSampleEntryPrime and decryptionRefused never reach here (their arms
             // above return first).
             return
@@ -462,7 +472,7 @@ extension HLSVideoEngine {
             )
             onLiveSourceReset?()
             return
-        case .eof, .readError, .keyframeStarvation:
+        case .eof, .readError, .keyframeStarvation, .avOutOfStep:
             // Host-provided custom readers own their own reconnection and no in-engine transport can
             // rebuild them, so their loss surfaces to the host immediately. #199: engine-created
             // ingest readers DO have a transport (the fresh-reader factory) and fall through into the
@@ -1064,6 +1074,46 @@ extension HLSVideoEngine {
     /// IN PLACE on the same demuxer and provider at the live continuation point. A reopen is the wrong
     /// tool here: a healthy socket needs no replacement. Source reopens retire their failed
     /// connection first, but this path can continue producing without any network negotiation.
+    /// `LiveAVWatchdog` stopped the pump. Out of step: the producer is rebuilt in place on the same
+    /// connection, and its audio gate opens on the picture's shift again. Starved: returns true, and the
+    /// caller reopens the source, whose fresh probe finds where the sound went. Past the session's
+    /// budget the watchdog is switched off and the producer rebuilt without it.
+    func handleLiveAVWatchdogVerdict(_ prod: HLSSegmentProducer, _ verdict: LiveAVWatchdog.Verdict) -> Bool {
+        restartLock.lock()
+        liveAVWatchdogRecoveries += 1
+        let spent = liveAVWatchdogRecoveries > Self.maxLiveAVWatchdogRecoveries
+        if spent { liveAVWatchdogEnabled = false }
+        let count = liveAVWatchdogRecoveries
+        restartLock.unlock()
+        if spent {
+            EngineLog.emit(
+                "[HLSVideoEngine] live A/V watchdog (\(verdict)) after \(count - 1) recoveries; switching it off "
+                + "for this session and rebuilding the producer in place",
+                category: .session)
+            BlockingWork.detached(priority: .userInitiated) { [weak self] in
+                self?.rebuildLiveProducerInPlace(failed: prod)
+            }
+            return false
+        }
+        switch verdict {
+        case .outOfStep:
+            EngineLog.emit(
+                "[HLSVideoEngine] live A/V watchdog (\(verdict)), recovery \(count)/\(Self.maxLiveAVWatchdogRecoveries): "
+                + "rebuilding the producer in place so the sound re-gates onto the picture",
+                category: .session)
+            BlockingWork.detached(priority: .userInitiated) { [weak self] in
+                self?.rebuildLiveProducerInPlace(failed: prod)
+            }
+            return false
+        case .starved:
+            EngineLog.emit(
+                "[HLSVideoEngine] live A/V watchdog (\(verdict)), recovery \(count)/\(Self.maxLiveAVWatchdogRecoveries): "
+                + "reopening the source so a fresh probe finds the sound",
+                category: .session)
+            return true
+        }
+    }
+
     func handleLiveMuxerFailure(_ prod: HLSSegmentProducer) {
         restartLock.lock()
         let nextNow = provider?.liveContinuationPoint().nextIndex ?? 0
@@ -1102,7 +1152,7 @@ extension HLSVideoEngine {
     /// continues at the live continuation point behind #EXT-X-DISCONTINUITY (the dead pump dropped its
     /// pending look-behind packets; the join gate re-syncs at the next IDR). `sessionAudioMoovPrimeFrame`
     /// flows in through `makeProducer`.
-    func rebuildLiveProducerInPlace(failed: HLSSegmentProducer) {
+    func rebuildLiveProducerInPlace(failed: HLSSegmentProducer, forceVersionedInit: Bool = false) {
         restartLock.lock()
         guard producer === failed, let prov = provider else {
             restartLock.unlock()
@@ -1116,6 +1166,7 @@ extension HLSVideoEngine {
             )
             newProd.continueLiveReplayHistory(from: failed)
             newProd.firstSegmentDiscontinuous = true
+            newProd.firstInitForcedVersioned = forceVersionedInit
             let newEpoch = newProd.epoch
             newProd.onVideoShiftKnown = { [weak self] shiftPts, _, _ in
                 self?.handleLiveTimelineRebase(shiftPts, seamOutputSeconds: outputEnd, producerEpoch: newEpoch)
@@ -1124,6 +1175,9 @@ extension HLSVideoEngine {
             liveRecoveryProducer = nil
             restartLock.unlock()
             retireProducer(failed)   // AE#443: the session's totals outlive the producer that held them
+            // The bridge's counter ran on through whatever the failed producer read but never served;
+            // re-arm it so its sound starts where the new producer puts the picture, as a VOD restart does.
+            audioBridge?.startSegment()
             newProd.start()
             EngineLog.emit(
                 "[HLSVideoEngine] live producer rebuilt in place: continuing at seg\(nextIndex) "
@@ -1576,6 +1630,9 @@ extension HLSVideoEngine {
             retireDemuxer(oldDem)
             oldDem?.close()
             if freshReader != nil { oldReader?.close() }
+            // As on an in-place rebuild: a reconnect joins at "now", and the bridge's free-running counter
+            // knows nothing of the stretch it missed. Re-armed, it rebases off the first reopened packet.
+            audioBridge?.startSegment()
             newProd.start()
             EngineLog.emit(
                 "[HLSVideoEngine] live reopen succeeded on attempt \(attempt): "

@@ -271,6 +271,36 @@ struct Issue222EAC3MoovPrimeTests {
         #expect(!tfdts.isEmpty)
     }
 
+    /// A live segment after a seam whose sound returns after its picture: the hole at the cut stays open
+    /// when the next segment is cut on its own timestamps, and movenc closes it otherwise.
+    @Test("a cut on own timestamps keeps a hole at the segment start")
+    func cutOnOwnTimestampsKeepsTheHole() throws {
+        for own in [true, false] {
+            let rig = try Rig()
+            try rig.open(audioFixture: Self.eac3Base64)
+            let frame = try rig.firstAudioFrameBytes()
+            let muxer = try rig.makeMuxer(audioPrime: nil)
+            try rig.writeAllVideoPackets(into: muxer)
+            try rig.writeAudioFrame(frame, dts: 0, into: muxer)
+            guard case .completed = muxer.cutFragmentForNextSegment(1, nextOnOwnTimestamps: own) else {
+                Issue.record("first cut must complete")
+                return
+            }
+            let returning: Int64 = 2 * 48000
+            try rig.writeAudioFrame(frame, dts: returning, into: muxer)
+            guard case .completed(let path, _) = muxer.cutFragmentForNextSegment(2) else {
+                Issue.record("second cut must complete")
+                return
+            }
+            let tfdts = Self.allTfdts(in: try Data(contentsOf: path))
+            if own {
+                #expect(tfdts.contains(returning), "the returning sound keeps its time, got \(tfdts)")
+            } else {
+                #expect(!tfdts.contains(returning) && !tfdts.isEmpty, "movenc closes the hole without it, got \(tfdts)")
+            }
+        }
+    }
+
     @Test("a prime frame is ignored when the session has no audio stream")
     func primeIgnoredWithoutAudioStream() throws {
         let rig = try Rig()

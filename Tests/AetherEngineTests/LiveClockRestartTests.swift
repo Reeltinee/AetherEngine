@@ -207,13 +207,16 @@ struct LiveClockRestartTests {
 
     @Test("a jump of a bridge's timeline is not applied again at the next seam")
     func bridgeJumpIsAppliedOnce() {
-        // The new program's sound starts 2 s late: the bridge is fed on without a gap and jumps by 2 s.
-        let first = HLSSegmentProducer.bridgeJumpTicks(fedShift: 1_180_000, wantedShift: 1_000_000, leadTicks: 0)
+        let first = HLSSegmentProducer.bridgeJumpTicks(fedShift: 1_180_000, wantedShift: 1_000_000)
         #expect(first == 180_000)
-        // The next seam moves picture and sound alike. What it is fed is still 2 s short, and it has jumped those.
-        #expect(HLSSegmentProducer.bridgeJumpTicks(fedShift: 5_180_000, wantedShift: 5_000_000, leadTicks: first) == 0)
-        #expect(HLSSegmentProducer.bridgeJumpTicks(fedShift: 5_198_000, wantedShift: 5_000_000, leadTicks: first) == 18_000)
-        #expect(HLSSegmentProducer.bridgeJumpTicks(fedShift: 5_100_000, wantedShift: 5_000_000, leadTicks: first) < 0)
+        let applied = HLSSegmentProducer.shiftAfterBridgeJump(
+            from: 1_180_000, toward: 1_000_000, requestedTicks: first, appliedSeconds: 2,
+            timeBaseSeconds: 1.0 / 90_000)
+        // Both clocks then move by 4,000,000 ticks. Only any new skew needs a correction.
+        let next = applied + 4_000_000
+        #expect(HLSSegmentProducer.bridgeJumpTicks(fedShift: next, wantedShift: 5_000_000) == 0)
+        #expect(HLSSegmentProducer.bridgeJumpTicks(fedShift: next + 18_000, wantedShift: 5_000_000) == 18_000)
+        #expect(HLSSegmentProducer.bridgeJumpTicks(fedShift: next - 80_000, wantedShift: 5_000_000) < 0)
     }
 
     @Test("sound one 33-bit wrap from the picture has a clock of its own where discontinuities are announced")

@@ -187,6 +187,15 @@ final class AudioBridge: @unchecked Sendable {
     // MARK: - State
 
     private var decoderCtx: UnsafeMutablePointer<AVCodecContext>?
+    /// The codec the decoder was opened for; moves when a live stream changes codec on the same PID.
+    private var decoderCodecID: AVCodecID = AV_CODEC_ID_NONE
+    /// Reads each packet's own header for a codec change the container did not announce.
+    private var formatGate: AudioFormatChangeGate?
+    /// Live: follow a codec change on the same stream by replacing the decoder (a provider switch
+    /// upstream can move a channel from AC-3 to AAC without a new PID). The producer turns it on.
+    private var followsCodecChanges = false
+    /// Decoders replaced for a codec change this session.
+    private(set) var codecChangeCount = 0
     private var encoderCtx: UnsafeMutablePointer<AVCodecContext>?
     private var swrCtx: OpaquePointer?
     /// The (sample_fmt, sample_rate, ch_layout) the swr context's INPUT side is currently configured for.
@@ -263,6 +272,12 @@ final class AudioBridge: @unchecked Sendable {
     /// increasing PTS in 1/sample_rate units.
     private var nextEncoderPTS: Int64 = 0
 
+    /// Decoded samples still to drop before the encoder, from a negative `noteTimelineJump`.
+    private var pendingDropSamples: Int64 = 0
+    /// The most sound one backward jump drops. A larger residual is a timeline error, not an overlap,
+    /// and muting that long would be worse than the offset.
+    static let maxTimelineDropSeconds = 3.0
+
     /// Consumed on the next decoded frame: rebases nextEncoderPTS off that frame's packet source-TB pts so the
     /// audio PTS tracks the source. Without it the counter drifts vs video across fragments because the FIFO
     /// retains a partial frame at each segment boundary. Armed at INIT (not just by startSegment): the packets
@@ -279,6 +294,9 @@ final class AudioBridge: @unchecked Sendable {
     /// A PTS jump alone would not do: the fMP4 muxer would give the frame before it the whole gap as
     /// its duration, the failure `fillAudioHole` exists for. Off for live, like the stream-copy fill.
     private var fillsSourceGaps = false
+    /// The longest gap `fillSourceGapIfNeeded` fills. Live sets it below the producer's seam threshold,
+    /// where a longer jump is a rebase that `noteTimelineJump` covers instead.
+    private var gapFillLimitSeconds = AudioBridge.maxGapFillSeconds
 
     /// Where the consumed source stands: a packet time plus the samples pushed since, counted at the
     /// rate they were decoded at. It follows the packets, never the encoder counter, so a
@@ -307,6 +325,9 @@ final class AudioBridge: @unchecked Sendable {
 
     /// Since the last rebase or fill: the consumed audio against the packets' times.
     private var consumedSource: SourcePosition?
+    /// Where silence from `keepUpWithSilence` ends, source time base. Late sound inside it is dropped:
+    /// the counter already put silence there, and encoding it after would leave it that much late.
+    private var keptSilenceEndPts: Int64?
     /// Since the last packet that decoded: tells a jump between two packets from timestamps that drift
     /// slowly against the sample count, which must not turn into a quarter second of silence every
     /// twenty minutes.
@@ -404,6 +425,7 @@ final class AudioBridge: @unchecked Sendable {
             throw AudioBridgeError.decoderAllocFailed
         }
         decoderCtx = dec
+        decoderCodecID = srcCodecID
         let copyRet = avcodec_parameters_to_context(dec, srcCodecpar)
         guard copyRet >= 0 else {
             cleanup()
@@ -741,6 +763,8 @@ final class AudioBridge: @unchecked Sendable {
         /// produced nothing.
         var framesDroppedBeforeFIFO = 0
         var samplesEnqueued: Int64 = 0
+        /// Samples dropped before the encoder so the sound keeps up after a backward live jump.
+        var samplesDroppedForTimeline: Int64 = 0
         /// Source packets fed since the FIFO last accepted a sample, reset by every accepted write.
         /// The decoder arm of `silenceIsStructural` is counted on this rather than on `packetsFed`,
         /// so a decoder that answers for a while and then stops is the same shape as one that never
@@ -763,6 +787,7 @@ final class AudioBridge: @unchecked Sendable {
             var parts = ["fed=\(packetsFed)", "decoded=\(framesDecoded)",
                          "enqueued=\(samplesEnqueued)", "emitted=\(packetsEmitted)"]
             if packetsRejected > 0 { parts.append("rejected=\(packetsRejected)") }
+            if samplesDroppedForTimeline > 0 { parts.append("timelineDropped=\(samplesDroppedForTimeline)") }
             if framesDroppedBeforeFIFO > 0 {
                 parts.append("droppedBeforeFIFO=\(framesDroppedBeforeFIFO)")
             }
@@ -818,7 +843,7 @@ final class AudioBridge: @unchecked Sendable {
         }
     }
 
-    private let decoderPacketThreshold: Int
+    private var decoderPacketThreshold: Int
 
     /// AE#474: the ENCODER arm's unit. `drainFIFOIntoEncoder(requireFull: true)` cannot encode below
     /// `frame_size`, so nothing can be emitted until that many samples have been enqueued, and the
@@ -913,10 +938,46 @@ final class AudioBridge: @unchecked Sendable {
             av_frame_unref(ef)
         }
         rebaseFromNextSourcePTS = true
+        pendingDropSamples = 0
+        keptSilenceEndPts = nil
         consumedSource = nil
         lastPacketSource = nil
         silentPacketsSinceDecode = 0
         filledGaps.removeAll()
+    }
+
+    /// Live: whether `feed` follows a codec change on the same stream (see `followsCodecChanges`).
+    func setFollowsCodecChanges(_ on: Bool) {
+        opLock.lock()
+        defer { opLock.unlock() }
+        followsCodecChanges = on
+    }
+
+    /// Replaces the decoder for a stream whose packets now carry another codec. The resampler follows
+    /// on the first frame (`swrInput`), the encoder and its timeline stay. Runs under `opLock`. On
+    /// failure the old decoder stays, and its rejections count as before.
+    private func replaceDecoder(for format: AudioBitstreamFormat) -> UnsafeMutablePointer<AVCodecContext>? {
+        let previous = String(cString: avcodec_get_name(decoderCodecID))
+        guard let codec = avcodec_find_decoder(format.codecID), let dec = avcodec_alloc_context3(codec) else {
+            EngineLog.emit("[AudioBridge] codec change to \(format): no decoder, keeping \(previous)", category: .session)
+            return nil
+        }
+        dec.pointee.pkt_timebase = srcTimeBase
+        guard AudioDecoderOptions.open(dec, codec) >= 0 else {
+            var dead: UnsafeMutablePointer<AVCodecContext>? = dec
+            avcodec_free_context(&dead)
+            EngineLog.emit("[AudioBridge] codec change to \(format): decoder failed to open, keeping \(previous)",
+                           category: .session)
+            return nil
+        }
+        avcodec_free_context(&decoderCtx)
+        decoderCtx = dec
+        decoderCodecID = format.codecID
+        decoderPacketThreshold = Self.decoderSilencePacketThreshold(for: format.codecID)
+        codecChangeCount += 1
+        EngineLog.emit("[AudioBridge] codec change #\(codecChangeCount) on the same stream: \(previous) -> \(format); "
+                       + "decoder replaced, encoder and timeline kept", category: .session)
+        return dec
     }
 
     /// AE#1208: whether `feed` fills gaps in the source with silence. The producer turns it on outside live.
@@ -924,6 +985,17 @@ final class AudioBridge: @unchecked Sendable {
         opLock.lock()
         defer { opLock.unlock() }
         fillsSourceGaps = on
+        gapFillLimitSeconds = Self.maxGapFillSeconds
+    }
+
+    /// Live: fill gaps up to `limit` seconds. A live source loses segments (an origin's 404, a PID
+    /// the producer follows after a second of silence) without its timestamps jumping far enough to
+    /// rebase, and the free-running counter then put the sound that much ahead of the picture.
+    func setFillsSourceGaps(_ on: Bool, upToSeconds limit: Double) {
+        opLock.lock()
+        defer { opLock.unlock() }
+        fillsSourceGaps = on
+        gapFillLimitSeconds = min(limit, Self.maxGapFillSeconds)
     }
 
     /// The gaps filled since the last call, oldest first.
@@ -966,10 +1038,10 @@ final class AudioBridge: @unchecked Sendable {
         let from = Double(span.start) * tb
         let to = Double(span.end) * tb
         consumedSource = SourcePosition(pts: packetPts, rate: consumed.rate)
-        guard to - from <= Self.maxGapFillSeconds else {
+        guard to - from <= gapFillLimitSeconds else {
             EngineLog.emit(
                 "[AudioBridge] AE#1208 source gap \(String(format: "%.3f", from))-\(String(format: "%.3f", to))s "
-                + "not filled: longer than \(Int(Self.maxGapFillSeconds)) s",
+                + "not filled: longer than \(Int(gapFillLimitSeconds)) s",
                 category: .session
             )
             return
@@ -984,6 +1056,27 @@ final class AudioBridge: @unchecked Sendable {
             + "filled with \(samples) silent samples",
             category: .session
         )
+    }
+
+    /// Live: the source's sound went quiet while the picture runs on (`HLSSegmentProducer`'s silence
+    /// keeper). Encodes `seconds` of silence, so AVPlayer, which waits on every track, keeps playing, and
+    /// moves the consumed source on by as much, so sound that comes back is measured from where the
+    /// silence ended rather than filled again.
+    func keepUpWithSilence(seconds: Double) -> [UnsafeMutablePointer<AVPacket>] {
+        opLock.lock()
+        defer { opLock.unlock() }
+        guard seconds > 0, seconds.isFinite, let enc = encoderCtx, let fifoPtr = fifo else { return [] }
+        let rate = enc.pointee.sample_rate
+        guard rate > 0 else { return [] }
+        var results: [UnsafeMutablePointer<AVPacket>] = []
+        pushSilence(samples: Int((seconds * Double(rate)).rounded()), enc: enc, fifo: fifoPtr, results: &results)
+        if var consumed = consumedSource, consumed.rate > 0 {
+            consumed.advance(samples: Int32((seconds * Double(consumed.rate)).rounded()), rate: consumed.rate,
+                             timeBase: srcTimeBase)
+            consumedSource = consumed
+            keptSilenceEndPts = consumed.expected(in: srcTimeBase)
+        }
+        return results
     }
 
     /// AE#1268: a stretch the decoder skipped while its packets ran on, too short for a hole. Filled to
@@ -1117,13 +1210,31 @@ final class AudioBridge: @unchecked Sendable {
 
     /// Live program-boundary correction. The free-running nextEncoderPTS counter collapses any audio splice gap
     /// sample-continuously while video keeps the rebase-preserved gap. Producer calls this with the residual
-    /// (audio gap minus video gap, seconds): positive deltas advance the PTS (AVPlayer renders silence), negative
-    /// (splice overlap) are clamped, the counter never rewinds. Called on the pump thread (same as feed). FIFO
+    /// (audio gap minus video gap, seconds): positive deltas advance the PTS (AVPlayer renders silence).
+    /// The counter never rewinds, so a negative delta (the sound would land after the picture: a splice
+    /// overlap, or a stream that rewound further than the picture) drops that much decoded sound before
+    /// the encoder instead, up to `maxTimelineDropSeconds`. Called on the pump thread (same as feed). FIFO
     /// leftover (< one frame) is stamped post-jump; that error is one-shot, bounded by one frame (~32 ms).
-    func noteTimelineJump(deltaSeconds: Double) {
+    /// Returns the seconds the bridge applied: all of `deltaSeconds`, or `-maxTimelineDropSeconds` when a
+    /// backward jump is past the cap, or 0 when it applied nothing. The producer keeps whatever was not
+    /// applied in its audio shift, so the next seam measures it again.
+    @discardableResult
+    func noteTimelineJump(deltaSeconds: Double) -> Double {
         opLock.lock()
         defer { opLock.unlock() }
-        guard deltaSeconds > 0, encoderTimeBase.den > 0 else { return }
+        guard encoderTimeBase.den > 0, deltaSeconds != 0, deltaSeconds.isFinite else { return 0 }
+        if deltaSeconds < 0 {
+            let seconds = min(-deltaSeconds, Self.maxTimelineDropSeconds)
+            let samples = Int64((seconds * Double(encoderTimeBase.den) / Double(max(encoderTimeBase.num, 1))).rounded())
+            pendingDropSamples += samples
+            EngineLog.emit(
+                "[AudioBridge] live timeline jump: \(String(format: "%.3f", deltaSeconds))s; dropping "
+                + "\(samples) samples of sound so it keeps up with the picture"
+                + (seconds < -deltaSeconds ? " (capped at \(Self.maxTimelineDropSeconds) s)" : ""),
+                category: .session
+            )
+            return -seconds
+        }
         let samples = Int64((deltaSeconds * Double(encoderTimeBase.den)).rounded())
         nextEncoderPTS += samples
         EngineLog.emit(
@@ -1131,6 +1242,7 @@ final class AudioBridge: @unchecked Sendable {
             + "(\(samples) samples) at encoder pts \(nextEncoderPTS)",
             category: .session
         )
+        return deltaSeconds
     }
 
     /// Replace the encoder with a freshly opened one of identical configuration. The muxer holds
@@ -1285,6 +1397,14 @@ final class AudioBridge: @unchecked Sendable {
     func feed(packet: UnsafePointer<AVPacket>) throws -> [UnsafeMutablePointer<AVPacket>] {
         opLock.lock()
         defer { opLock.unlock() }
+        if followsCodecChanges, let data = packet.pointee.data, packet.pointee.size > 0 {
+            if formatGate == nil { formatGate = AudioFormatChangeGate(declaredCodec: decoderCodecID, strict: false) }
+            let sniffed = AudioBitstreamFormat.sniff(UnsafeRawBufferPointer(start: data, count: Int(packet.pointee.size)))
+            if let changed = formatGate?.observe(sniffed),
+               AudioBitstreamFormat.family(of: decoderCodecID) != changed.family {
+                _ = replaceDecoder(for: changed)
+            }
+        }
         guard let dec = decoderCtx,
               let enc = encoderCtx,
               let swr = swrCtx,
@@ -1308,6 +1428,19 @@ final class AudioBridge: @unchecked Sendable {
         // AE#1366: only a time the source gave can say that audio is missing. A made-up one still anchors a
         // rebase, since the packets before the next real time need a place.
         let sourcePts = SynthesizedAudioTime.isMarked(packet) ? Self.avNoPTS : packetPts
+        if let end = keptSilenceEndPts, sourcePts != Self.avNoPTS {
+            let duration = max(packet.pointee.duration, 0)
+            if packetPts &+ duration <= end {
+                return results
+            }
+            keptSilenceEndPts = nil
+            // A packet across the silence's end: only its part after it is sound the silence did not cover.
+            if packetPts < end, encoderTimeBase.den > 0 {
+                let seconds = Double(end &- packetPts) * av_q2d(srcTimeBase)
+                pendingDropSamples += Int64((seconds * Double(encoderTimeBase.den)
+                                             / Double(max(encoderTimeBase.num, 1))).rounded())
+            }
+        }
 
         guard let sf = borrowScratchSrcFrame() else { return results }
         defer { av_frame_unref(sf) }
@@ -1734,6 +1867,13 @@ final class AudioBridge: @unchecked Sendable {
         let frameSize = enc.pointee.frame_size > 0 ? enc.pointee.frame_size : Self.assumedEncoderFrameSize
         let nChannels = enc.pointee.ch_layout.nb_channels
 
+        if pendingDropSamples > 0 {
+            let drop = Int32(min(Int64(av_audio_fifo_size(fifo)), pendingDropSamples))
+            if drop > 0, av_audio_fifo_drain(fifo, drop) >= 0 {
+                pendingDropSamples -= Int64(drop)
+                stats.samplesDroppedForTimeline += Int64(drop)
+            }
+        }
         while true {
             let available = av_audio_fifo_size(fifo)
             let chunkSize: Int32

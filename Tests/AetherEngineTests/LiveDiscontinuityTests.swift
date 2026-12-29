@@ -2,6 +2,7 @@
 // Pins the producer-flag -> provider -> playlist-builder path for #EXT-X-DISCONTINUITY placement.
 // Does not use the mpegts demuxer (it normalizes PTS jumps before the producer sees them).
 import XCTest
+import AetherLibavutil
 @testable import AetherEngine
 
 /// Hand-built segment list with a discontinuity at a known index; only playlist-builder-relevant members are meaningful.
@@ -27,6 +28,45 @@ private final class MockLiveProvider: HLSSegmentProvider, @unchecked Sendable {
 }
 
 final class LiveDiscontinuityTests: XCTestCase {
+
+    /// A step back the monotonic gate does not repair is rebased: nothing between the two reaches the muxer
+    /// backward (a 1 s step back once did, at a 1.5 s threshold).
+    func testEveryBackwardStepIsRepairedOrRebased() {
+        for rate in [1_000, 44_100, 48_000, 90_000] {
+            let ceiling = Int64(HLSSegmentProducer.monotonicGlitchCeilingSeconds * Double(rate))
+            XCTAssertTrue(HLSSegmentProducer.isTimelineDiscontinuity(
+                jumpTicks: -ceiling - 1, tickSeconds: 1 / Double(rate)))
+        }
+    }
+
+    func testAStepOfExactlyTheCeilingIsTheMonotonicGates() {
+        let tick = 1.0 / 90_000
+        XCTAssertFalse(HLSSegmentProducer.isTimelineDiscontinuity(jumpTicks: -45_000, tickSeconds: tick))
+        XCTAssertTrue(HLSSegmentProducer.isTimelineDiscontinuity(jumpTicks: -45_001, tickSeconds: tick))
+        XCTAssertTrue(HLSSegmentProducer.isTimelineDiscontinuity(jumpTicks: -90_000, tickSeconds: tick))
+        XCTAssertFalse(HLSSegmentProducer.isTimelineDiscontinuity(jumpTicks: 899_999, tickSeconds: tick))
+        XCTAssertTrue(HLSSegmentProducer.isTimelineDiscontinuity(jumpTicks: 900_000, tickSeconds: tick))
+        XCTAssertFalse(HLSSegmentProducer.isTimelineDiscontinuity(jumpTicks: -900_000, tickSeconds: 0))
+    }
+
+    /// A short step back rebases but leaves the replay guard the history the other track may need.
+    func testAShortStepBackKeepsTheReplayHistory() {
+        let tick = 1.0 / 90_000
+        XCTAssertFalse(HLSSegmentProducer.seamResetsReplayHistory(jumpTicks: -117_000, tickSeconds: tick))
+        XCTAssertTrue(HLSSegmentProducer.seamResetsReplayHistory(jumpTicks: -135_000, tickSeconds: tick))
+        XCTAssertTrue(HLSSegmentProducer.seamResetsReplayHistory(jumpTicks: 1_080_000, tickSeconds: tick))
+    }
+
+    /// After a seam, silence starts no earlier than the segment's picture, and none goes in before it is known.
+    func testFillAfterASeamWaitsForThePicture() {
+        let video = AVRational(num: 1, den: 90_000), audio = AVRational(num: 1, den: 48_000)
+        XCTAssertNil(HLSSegmentProducer.fillStartAfterSeam(866_304, segmentVideoStartPts: Int64.min,
+                                                           videoTimeBase: video, audioTimeBase: audio))
+        XCTAssertEqual(HLSSegmentProducer.fillStartAfterSeam(866_304, segmentVideoStartPts: 1_801_800,
+                                                             videoTimeBase: video, audioTimeBase: audio), 960_960)
+        XCTAssertEqual(HLSSegmentProducer.fillStartAfterSeam(970_000, segmentVideoStartPts: 1_801_800,
+                                                             videoTimeBase: video, audioTimeBase: audio), 970_000)
+    }
 
     func testDiscontinuityTagPrecedesOnlyTheBoundarySegment() {
         let provider = MockLiveProvider(count: 5, discontinuousIndex: 2)

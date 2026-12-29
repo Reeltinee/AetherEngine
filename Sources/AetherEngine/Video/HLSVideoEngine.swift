@@ -721,7 +721,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
     /// Per-frame fallback durations in source time_base for backfilling `pkt->duration`
     /// when the matroska demuxer drops per-block durations. Computed once in `start()`.
     private var videoFallbackDurationPts: Int64 = 40
-    private var audioFallbackDurationPts: Int64 = 0
+    var audioFallbackDurationPts: Int64 = 0
 
     /// First video keyframe PTS in source video TB. Non-zero on MKV remuxes where the IDR lives
     /// past PTS=0. Producer subtracts this from every packet so seg-0's tfdt aligns with the
@@ -1017,7 +1017,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
         }
     }
 
-    private var ownedCodecParams: [OwnedCodecParameters] = []
+    var ownedCodecParams: [OwnedCodecParameters] = []
 
     /// In-flight live reopen demuxer, registered before its blocking open so `stop()` can abort it
     /// (prevents orphan reconnect loops across channel zaps).
@@ -1328,6 +1328,14 @@ public final class HLSVideoEngine: @unchecked Sendable {
     /// arrives, which no probe can predict: movenc rejects an immediate moov for E-AC-3 regardless of
     /// extradata, so a pre-flight cannot tell a video-first interleave apart from a healthy source.
     var sessionAudioMoovPrimeFrame: [UInt8]?
+    /// Live audio format changes on the same PID this session rebuilt for (`handleLiveAudioFormatChange`).
+    var liveAudioFormatChanges = 0
+    /// Recoveries `LiveAVWatchdog` has asked for this session. After `maxLiveAVWatchdogRecoveries` the
+    /// watchdog is switched off for the rest of the session, so a source whose sound is simply off can
+    /// never put it into a rebuild or reconnect loop.
+    var liveAVWatchdogRecoveries = 0
+    var liveAVWatchdogEnabled = true
+    static let maxLiveAVWatchdogRecoveries = 2
     /// AE#366: a producer searched the whole source for a frame that can build the audio sample
     /// entry and found none. Structural (never set from a read failure), so the session stops paying
     /// for the search on every later revive attempt.
@@ -5023,6 +5031,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
             self.onLiveAudioStreamChanged?(stream, chosen, prod.sourceAudioTracks)
         }
         if liveStallClocksLifted { prod.sourceStarvationTimeoutSeconds = 600 }
+        prod.avWatchdogEnabled = liveAVWatchdogEnabled
         prod.onFirstHDR10PlusDetected = { [weak self] in
             self?.notifyHDR10PlusOnce()
         }

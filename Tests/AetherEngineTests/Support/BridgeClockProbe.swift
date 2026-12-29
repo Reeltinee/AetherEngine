@@ -31,11 +31,14 @@ final class BridgeClockProbe: AudioTranscodingBridge, @unchecked Sendable {
         return try inner.feed(packet: packet)
     }
 
-    func noteTimelineJump(deltaSeconds: Double) {
-        // AudioBridge cannot go back either.
-        lock.withLock { played += max(0, deltaSeconds) }
-        inner.noteTimelineJump(deltaSeconds: deltaSeconds)
+    @discardableResult
+    func noteTimelineJump(deltaSeconds: Double) -> Double {
+        let applied = inner.noteTimelineJump(deltaSeconds: deltaSeconds)
+        lock.withLock { played += applied }
+        return applied
     }
+
+    func setFollowsCodecChanges(_ on: Bool) { inner.setFollowsCodecChanges(on) }
 
     var encoderCodecpar: UnsafeMutablePointer<AVCodecParameters>? { inner.encoderCodecpar }
     var encoderTimeBase: AVRational { inner.encoderTimeBase }

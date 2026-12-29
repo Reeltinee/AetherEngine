@@ -12,6 +12,12 @@ the public-API contract.
 
 The next release is a major (8.0.0), because an app that lists FFmpegBuild itself has to change that line.
 
+### Live playback in this fork
+
+- Reopen at the delivered HLS edge and tolerate short playlist stalls. Allow a fresh software join for engine-owned live HLS.
+- Keep native sound aligned through codec switches, holes and clock resets. Carry the applied bridge correction into the next splice and keep replay history across small repairs.
+- Enable opt-in recording of delivered fragments for playback tests with AETHER_SERVED_DUMP.
+
 ### Added
 
 - **`setVarispeed(_:)` plays faster or slower with the pitch following, like a turntable (AE#1461).** `setRate` keeps the
