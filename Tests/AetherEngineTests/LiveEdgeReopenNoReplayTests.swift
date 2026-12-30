@@ -143,6 +143,20 @@ struct LiveEdgeReopenNoReplayTests {
         #expect(fresh?.joinPoint == .liveEdgeAfter(41))
     }
 
+    @Test("ending a tune releases the last reopened reader even when it never delivered")
+    func releasesReopenedReader() throws {
+        weak var last: HLSLiveIngestReader?
+        do {
+            let url = try #require(URL(string: "https://origin.example/media.m3u8"))
+            let first = HLSLiveIngestReader(playlistURL: url)
+            let next = try #require(first.makeFreshMainReader())
+            last = next
+            next.close()
+            first.invalidateTransport()
+        }
+        #expect(last == nil)
+    }
+
     // MARK: - Support
 
     private func resumeSequence(_ reader: HLSLiveIngestReader?) -> Int? {

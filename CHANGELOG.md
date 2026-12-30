@@ -12,6 +12,9 @@ the public-API contract.
 
 ### Fixed
 
+- **A live tune that reconnected gives its readers back when it ends.** Each reopened reader held the list of the
+  session's readers, and that list held the newest reader, so the pair stayed in memory after the tune. The first
+  reader now owns the list and the reopened ones only borrow it.
 - **A live channel at the edge no longer replays seconds it already showed when its ingest reopens.** The edge
   join's coverage reaches several seconds back from the newest segment, so a reopen of the engine's live ingest
   re-read the 5 to 8 segments the old reader had delivered, and the viewer watched them again. A reopen now joins
