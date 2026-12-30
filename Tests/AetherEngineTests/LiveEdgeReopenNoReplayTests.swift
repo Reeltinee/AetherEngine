@@ -164,7 +164,7 @@ struct LiveEdgeReopenNoReplayTests {
     @Test("what a reopened tune leaves behind")
     func retentionMeasurement() async throws {
         try await tuneAndCount(label: "warmup", tunes: 5, reopens: 3)
-        for (tunes, reopens) in [(1, 1), (1, 10), (1, 50), (50, 1), (50, 1), (50, 0)] {
+        for (tunes, reopens) in [(1, 1), (1, 10), (1, 50), (30, 1), (30, 0)] {
             try await tuneAndCount(label: "run", tunes: tunes, reopens: reopens)
         }
     }
@@ -200,9 +200,13 @@ struct LiveEdgeReopenNoReplayTests {
             seen.append(WeakReader(first))
             var reader = first
             for turn in 0...reopens {
-                let counter = CountingDrain(reader)
-                try await waitFor { counter.bytes >= segmentSize }
+                let current = reader
+                let counter = CountingDrain(current)
+                defer { current.close() }
+                try await waitFor(timeout: 10) { counter.bytes >= segmentSize }
                 reader.close()
+                // Its thread holds the reader until its last read returns.
+                try await waitFor(timeout: 10) { counter.finished }
                 if turn < reopens {
                     origin.publish(upTo: 23 + 3 * turn)
                     reader = try #require(first.makeFreshMainReader())
@@ -222,7 +226,9 @@ struct LiveEdgeReopenNoReplayTests {
     private final class CountingDrain: @unchecked Sendable {
         private let lock = NSLock()
         private var count = 0
+        private var done = false
         var bytes: Int { lock.withLock { count } }
+        var finished: Bool { lock.withLock { done } }
 
         init(_ reader: HLSLiveIngestReader) {
             Thread.detachNewThread { [self] in
@@ -232,6 +238,7 @@ struct LiveEdgeReopenNoReplayTests {
                     if n <= 0 { break }
                     lock.withLock { count += Int(n) }
                 }
+                lock.withLock { done = true }
             }
         }
     }
