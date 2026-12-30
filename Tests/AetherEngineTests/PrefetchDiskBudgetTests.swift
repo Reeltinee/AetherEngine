@@ -30,6 +30,16 @@ struct PrefetchBudgetSizingTests {
                                                        capRelaxed: true) == 2 << 30)
     }
 
+    @Test("An important-usage answer of 0 or none falls back to the volume's plain free space")
+    func freeSpaceFallsBackToThePlainFigure() {
+        #expect(HLSVideoEngine.usableFreeBytes(forImportantUsage: 0, plain: 40 << 30) == 40 << 30)
+        #expect(HLSVideoEngine.usableFreeBytes(forImportantUsage: nil, plain: 40 << 30) == 40 << 30)
+        #expect(HLSVideoEngine.usableFreeBytes(forImportantUsage: 60 << 30, plain: 40 << 30) == 60 << 30)
+        #expect(HLSVideoEngine.usableFreeBytes(forImportantUsage: 0, plain: 0) == 0)
+        #expect(HLSVideoEngine.usableFreeBytes(forImportantUsage: 0, plain: nil) == 0)
+        #expect(HLSVideoEngine.usableFreeBytes(forImportantUsage: nil, plain: nil) == nil)
+    }
+
     @Test("The cap relaxes only above the historical window ceiling")
     func capRelaxesOnlyForOptInWindows() {
         #expect(HLSVideoEngine.retentionCapRelaxed(forwardWindowSegments: 10) == false)

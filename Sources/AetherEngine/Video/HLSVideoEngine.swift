@@ -1467,6 +1467,15 @@ public final class HLSVideoEngine: @unchecked Sendable {
     /// (150 segments x ~10 MB for 4K HEVC ~ 1.5 GB), i.e. the old `clampedForwardWindow` ceiling.
     static let defaultRetentionCapWindowCeiling = 150
 
+    /// The free space the disk budgets count with. The important-usage figure includes what the system
+    /// would clear on demand, so it is never below the plain one on a volume it can judge. macOS can
+    /// answer 0 for it while the volume has tens of GB free (seen for an account running tests without a
+    /// desktop session); the plain figure decides then, and a full volume reads 0 there too.
+    static func usableFreeBytes(forImportantUsage important: Int64?, plain: Int64?) -> Int64? {
+        if let important, important > 0 { return important }
+        return plain ?? important
+    }
+
     /// #207: a window past `defaultRetentionCapWindowCeiling` is an explicit host opt-in into a
     /// whole-source prefetch, so the budget follows it up (see `sessionRetentionBudgetBytes`).
     static func retentionCapRelaxed(forwardWindowSegments: Int) -> Bool {
@@ -2620,9 +2629,11 @@ public final class HLSVideoEngine: @unchecked Sendable {
             .resourceValues(forKeys: [.volumeAvailableCapacityKey]))?
             .volumeAvailableCapacity.map(Int64.init)
         #else
-        let measuredAvailableBytes = (try? URL(fileURLWithPath: NSTemporaryDirectory())
-            .resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
-            .volumeAvailableCapacityForImportantUsage
+        let volume = try? URL(fileURLWithPath: NSTemporaryDirectory())
+            .resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
+        let measuredAvailableBytes = Self.usableFreeBytes(
+            forImportantUsage: volume?.volumeAvailableCapacityForImportantUsage,
+            plain: volume?.volumeAvailableCapacity.map(Int64.init))
         #endif
         let availableBytes = measuredAvailableBytes.map { $0 + Int64(parkedCandidate?.totalBytes ?? 0) }
         // `windowScale` came from the cut plan above. Read by the cache below and by every producer,

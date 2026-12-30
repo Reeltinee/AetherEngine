@@ -15,6 +15,9 @@ the public-API contract.
 - **A live tune that reconnected gives its readers back when it ends.** Each reopened reader held the list of the
   session's readers, and that list held the newest reader, so the pair stayed in memory after the tune. The first
   reader now owns the list and the reopened ones only borrow it.
+- **A free-space answer of 0 no longer turns off the disk cache.** On macOS and iOS the engine asks how much space the
+  system would free for important data, and macOS can answer 0 for a process while the volume has plenty. The plain
+  free space of the volume now counts instead when that answer is 0 or missing.
 - **A live channel at the edge no longer replays seconds it already showed when its ingest reopens.** The edge
   join's coverage reaches several seconds back from the newest segment, so a reopen of the engine's live ingest
   re-read the 5 to 8 segments the old reader had delivered, and the viewer watched them again. A reopen now joins
