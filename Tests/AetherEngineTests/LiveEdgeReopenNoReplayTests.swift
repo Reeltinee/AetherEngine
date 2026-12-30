@@ -1,5 +1,6 @@
 import Testing
 import Foundation
+import Darwin
 @testable import AetherEngine
 
 /// A live session at the edge whose ingest reopens (a stalled or dropped source) must not hand the
@@ -141,6 +142,84 @@ struct LiveEdgeReopenNoReplayTests {
         let fresh = reader.makeFreshMainReader()
         defer { fresh?.close() }
         #expect(fresh?.joinPoint == .liveEdgeAfter(41))
+    }
+
+    // MARK: - Measurement
+
+    /// Prints what stays after tunes with reopens end: readers alive and this process's memory.
+    @Test("what a reopened tune leaves behind")
+    func retentionMeasurement() async throws {
+        try await tuneAndCount(label: "warmup", tunes: 5, reopens: 3)
+        for (tunes, reopens) in [(1, 1), (1, 10), (1, 50), (50, 1), (50, 1), (50, 0)] {
+            try await tuneAndCount(label: "run", tunes: tunes, reopens: reopens)
+        }
+    }
+
+    private final class WeakReader { weak var reader: HLSLiveIngestReader?; init(_ r: HLSLiveIngestReader) { reader = r } }
+
+    private func footprintKB() -> Int {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+        let kr = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        return kr == KERN_SUCCESS ? Int(info.phys_footprint / 1024) : -1
+    }
+
+    private func heapKB() -> Int {
+        var stats = malloc_statistics_t()
+        malloc_zone_statistics(nil, &stats)
+        return Int(stats.size_in_use / 1024)
+    }
+
+    private func tuneAndCount(label: String, tunes: Int, reopens: Int) async throws {
+        let segmentSize = 512 * 1024
+        let heapBefore = heapKB(), footBefore = footprintKB()
+        var seen: [WeakReader] = []
+        for _ in 0..<tunes {
+            let origin = try #require(GrowingOrigin(segment: { _ in Data(repeating: 0x47, count: segmentSize) }))
+            origin.publish(upTo: 20)
+            let url = try #require(URL(string: "http://127.0.0.1:\(origin.port)/media.m3u8"))
+            let first = HLSLiveIngestReader(playlistURL: url)
+            seen.append(WeakReader(first))
+            var reader = first
+            for turn in 0...reopens {
+                let counter = CountingDrain(reader)
+                try await waitFor { counter.bytes >= segmentSize }
+                reader.close()
+                if turn < reopens {
+                    origin.publish(upTo: 23 + 3 * turn)
+                    reader = try #require(first.makeFreshMainReader())
+                    seen.append(WeakReader(reader))
+                }
+            }
+            first.invalidateTransport()
+            origin.stop()
+        }
+        try await Task.sleep(nanoseconds: 3_000_000_000)
+        let alive = seen.filter { $0.reader != nil }.count
+        print("RETAINED \(label) tunes=\(tunes) reopens=\(reopens) alive=\(alive) of \(seen.count) "
+              + "heapKB=\(heapKB() - heapBefore) footprintKB=\(footprintKB() - footBefore)")
+    }
+
+    /// Reads and counts without keeping the bytes.
+    private final class CountingDrain: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+        var bytes: Int { lock.withLock { count } }
+
+        init(_ reader: HLSLiveIngestReader) {
+            Thread.detachNewThread { [self] in
+                var buf = [UInt8](repeating: 0, count: 32 * 1024)
+                while true {
+                    let n = buf.withUnsafeMutableBufferPointer { reader.read($0.baseAddress, size: Int32($0.count)) }
+                    if n <= 0 { break }
+                    lock.withLock { count += Int(n) }
+                }
+            }
+        }
     }
 
     // MARK: - Support
